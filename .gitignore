@@ -24,7 +24,7 @@ google-services.json
 *.bin
 *.gguf
 *.tflite
-models/
+/models/
 
 # IDE & OS metadata
 .idea/
