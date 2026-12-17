@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">KozoEdge</string>
+    <string name="download_channel_name">Model Downloads</string>
+    <string name="download_channel_description">Progress updates for offline LiteRT-LM model downloads</string>
+</resources>
