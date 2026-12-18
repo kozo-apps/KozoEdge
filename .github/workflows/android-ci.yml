@@ -132,14 +132,17 @@ jobs:
           "$APKSIGNER" verify --verbose "$TARGET_APK"
 
           BADGING=$("$AAPT2" dump badging "$TARGET_APK" | grep "^package:")
-          APK_PACKAGE=$(echo "$BADGING" | sed -n "s/.*name='\([^']*\)'.*/\1/p")
-          APK_VERSION_CODE=$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
-          APK_VERSION_NAME=$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          APK_PACKAGE=$(echo "$BADGING" | grep -oP "(?<=\bname=')[^']+" | head -n 1)
+          APK_VERSION_CODE=$(echo "$BADGING" | grep -oP "(?<=\bversionCode=')[^']+" | head -n 1)
+          APK_VERSION_NAME=$(echo "$BADGING" | grep -oP "(?<=\bversionName=')[^']+" | head -n 1)
 
           GRADLE_META=$(./gradlew -q :app:printReleaseMetadata)
           GRADLE_PACKAGE=$(echo "$GRADLE_META" | awk -F= '/^PACKAGE_NAME=/{print $2}')
           GRADLE_VERSION_CODE=$(echo "$GRADLE_META" | awk -F= '/^VERSION_CODE=/{print $2}')
           GRADLE_VERSION_NAME=$(echo "$GRADLE_META" | awk -F= '/^VERSION_NAME=/{print $2}')
+
+          echo "APK badging: package=${APK_PACKAGE} versionCode=${APK_VERSION_CODE} versionName=${APK_VERSION_NAME}"
+          echo "Gradle meta: package=${GRADLE_PACKAGE} versionCode=${GRADLE_VERSION_CODE} versionName=${GRADLE_VERSION_NAME}"
 
           if [ "$APK_PACKAGE" != "$GRADLE_PACKAGE" ] || \
              [ "$APK_VERSION_CODE" != "$GRADLE_VERSION_CODE" ] || \
