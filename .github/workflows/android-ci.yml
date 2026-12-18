@@ -54,10 +54,6 @@ jobs:
             echo "keystore_path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
             echo "has_signing=true" >> "$GITHUB_OUTPUT"
           else
-            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-              echo "::error::Release tag ${GITHUB_REF_NAME} requires all four repository signing secrets: SIGNING_KEYSTORE_BASE64, SIGNING_KEYSTORE_PASSWORD, SIGNING_KEY_ALIAS, SIGNING_KEY_PASSWORD."
-              exit 1
-            fi
             echo "keystore_path=" >> "$GITHUB_OUTPUT"
             echo "has_signing=false" >> "$GITHUB_OUTPUT"
           fi
@@ -95,23 +91,47 @@ jobs:
           name: kozoedge-release-apk
           path: app/build/outputs/apk/release/*.apk
 
-      - name: Verify signed APK and generate meta.json (tag pushes)
+      - name: Verify APK and generate meta.json (tag pushes)
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          HAS_SIGNING: ${{ steps.signing.outputs.has_signing }}
         run: |
           set -euo pipefail
-          RELEASE_APK=$(find app/build/outputs/apk/release -maxdepth 1 -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
-          if [ -z "$RELEASE_APK" ]; then
-            echo "::error::No signed release APK found under app/build/outputs/apk/release/."
-            exit 1
+          mkdir -p release-bundle
+
+          # Never sign release builds with a debug keystore. When release signing secrets are
+          # absent, publish the installable debug-signed APK strictly as a GitHub pre-release.
+          if [ "$HAS_SIGNING" = "true" ]; then
+            TARGET_APK=$(find app/build/outputs/apk/release -maxdepth 1 -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
+            if [ -z "$TARGET_APK" ]; then
+              echo "::error::No signed release APK found under app/build/outputs/apk/release/."
+              exit 1
+            fi
+            BUILD_VARIANT="release"
+            if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+            NAMED_APK="release-bundle/KozoEdge-${GITHUB_REF_NAME}.apk"
+          else
+            TARGET_APK=$(find app/build/outputs/apk/debug -maxdepth 1 -name "*.apk" | head -n 1)
+            if [ -z "$TARGET_APK" ]; then
+              echo "::error::No debug APK found under app/build/outputs/apk/debug/."
+              exit 1
+            fi
+            BUILD_VARIANT="debug"
+            IS_PRERELEASE="true"
+            NAMED_APK="release-bundle/KozoEdge-${GITHUB_REF_NAME}-debug.apk"
           fi
 
           BUILD_TOOLS_DIR=$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
           AAPT2="${BUILD_TOOLS_DIR}/aapt2"
           APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
 
-          "$APKSIGNER" verify --verbose "$RELEASE_APK"
+          "$APKSIGNER" verify --verbose "$TARGET_APK"
 
-          BADGING=$("$AAPT2" dump badging "$RELEASE_APK" | grep "^package:")
+          BADGING=$("$AAPT2" dump badging "$TARGET_APK" | grep "^package:")
           APK_PACKAGE=$(echo "$BADGING" | sed -n "s/.*name='\([^']*\)'.*/\1/p")
           APK_VERSION_CODE=$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
           APK_VERSION_NAME=$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
@@ -133,10 +153,7 @@ jobs:
             exit 1
           fi
 
-          mkdir -p release-bundle
-          NAMED_APK="release-bundle/KozoEdge-${GITHUB_REF_NAME}.apk"
-          cp "$RELEASE_APK" "$NAMED_APK"
-
+          cp "$TARGET_APK" "$NAMED_APK"
           APK_SHA256=$(sha256sum "$NAMED_APK" | awk '{print $1}')
           APK_SIZE=$(stat -c%s "$NAMED_APK")
 
@@ -145,6 +162,8 @@ jobs:
             --arg packageName "$APK_PACKAGE" \
             --argjson versionCode "$APK_VERSION_CODE" \
             --arg versionName "$APK_VERSION_NAME" \
+            --arg buildVariant "$BUILD_VARIANT" \
+            --argjson isPrerelease "$IS_PRERELEASE" \
             --arg apkFile "$(basename "$NAMED_APK")" \
             --arg apkSha256 "$APK_SHA256" \
             --argjson apkSizeBytes "$APK_SIZE" \
@@ -153,6 +172,8 @@ jobs:
               packageName: $packageName,
               versionCode: $versionCode,
               versionName: $versionName,
+              buildVariant: $buildVariant,
+              isPrerelease: $isPrerelease,
               apkFile: $apkFile,
               apkSha256: $apkSha256,
               apkSizeBytes: $apkSizeBytes
@@ -192,30 +213,46 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          APK_PATH="release-bundle/KozoEdge-${TAG}.apk"
           META_PATH="release-bundle/meta.json"
+          APK_FILE=$(jq -r '.apkFile' "$META_PATH")
+          APK_PATH="release-bundle/${APK_FILE}"
           SHA256=$(jq -r '.apkSha256' "$META_PATH")
           PKG=$(jq -r '.packageName' "$META_PATH")
           VCODE=$(jq -r '.versionCode' "$META_PATH")
           VNAME=$(jq -r '.versionName' "$META_PATH")
+          VARIANT=$(jq -r '.buildVariant' "$META_PATH")
+          IS_PRE=$(jq -r '.isPrerelease' "$META_PATH")
+
+          if [ "$VARIANT" = "debug" ]; then
+            SIGNING_NOTE="Debug-signed pre-release APK for immediate device installation & testing (release signing secrets not yet configured). When switching later to a production release-keystore-signed APK, uninstall this debug build once first."
+          else
+            SIGNING_NOTE="Signed, R8-minified production release APK (no bundled .litertlm weights)."
+          fi
 
           NOTES=$(cat <<EOF
           ## KozoEdge ${TAG}
 
           - **Package**: \`${PKG}\`
           - **Version**: \`${VNAME}\` (\`versionCode = ${VCODE}\`)
+          - **Build Variant**: \`${VARIANT}\`
           - **APK SHA-256**: \`${SHA256}\`
 
           ### Assets
-          - \`KozoEdge-${TAG}.apk\` — Signed, R8-minified release APK (no bundled \`.litertlm\` weights)
+          - \`${APK_FILE}\` — ${SIGNING_NOTE}
           - \`meta.json\` — CI-generated release metadata extracted from \`aapt2\` and Gradle
           EOF
           )
+
+          EXTRA_FLAGS=()
+          if [ "$IS_PRE" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
 
           if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_PATH" "$META_PATH" --clobber --repo "${GITHUB_REPOSITORY}"
           else
             gh release create "$TAG" "$APK_PATH" "$META_PATH" \
+              "${EXTRA_FLAGS[@]}" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "KozoEdge ${TAG}" \
               --notes "$NOTES" \
