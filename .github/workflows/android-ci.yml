@@ -25,7 +25,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -40,13 +40,24 @@ jobs:
         id: signing
         env:
           SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
-          if [ -n "$SIGNING_KEYSTORE_BASE64" ]; then
+          set -euo pipefail
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ] && \
+             [ -n "$SIGNING_KEYSTORE_PASSWORD" ] && \
+             [ -n "$SIGNING_KEY_ALIAS" ] && \
+             [ -n "$SIGNING_KEY_PASSWORD" ]; then
             KEYSTORE_FILE="${RUNNER_TEMP}/release-keystore.jks"
-            echo "$SIGNING_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            printf '%s' "$SIGNING_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > "$KEYSTORE_FILE"
             echo "keystore_path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
             echo "has_signing=true" >> "$GITHUB_OUTPUT"
           else
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "::error::Release tag ${GITHUB_REF_NAME} requires all four repository signing secrets: SIGNING_KEYSTORE_BASE64, SIGNING_KEYSTORE_PASSWORD, SIGNING_KEY_ALIAS, SIGNING_KEY_PASSWORD."
+              exit 1
+            fi
             echo "keystore_path=" >> "$GITHUB_OUTPUT"
             echo "has_signing=false" >> "$GITHUB_OUTPUT"
           fi
@@ -84,17 +95,22 @@ jobs:
           name: kozoedge-release-apk
           path: app/build/outputs/apk/release/*.apk
 
-      - name: Generate meta.json from APK & Gradle output (tag pushes)
+      - name: Verify signed APK and generate meta.json (tag pushes)
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
-          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          RELEASE_APK=$(find app/build/outputs/apk/release -maxdepth 1 -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
           if [ -z "$RELEASE_APK" ]; then
-            echo "No release APK found!" >&2
+            echo "::error::No signed release APK found under app/build/outputs/apk/release/."
             exit 1
           fi
 
-          AAPT2=$(find "${ANDROID_HOME}/build-tools" -name aapt2 | sort -V | tail -n 1)
+          BUILD_TOOLS_DIR=$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          AAPT2="${BUILD_TOOLS_DIR}/aapt2"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+
+          "$APKSIGNER" verify --verbose "$RELEASE_APK"
+
           BADGING=$("$AAPT2" dump badging "$RELEASE_APK" | grep "^package:")
           APK_PACKAGE=$(echo "$BADGING" | sed -n "s/.*name='\([^']*\)'.*/\1/p")
           APK_VERSION_CODE=$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
@@ -108,19 +124,28 @@ jobs:
           if [ "$APK_PACKAGE" != "$GRADLE_PACKAGE" ] || \
              [ "$APK_VERSION_CODE" != "$GRADLE_VERSION_CODE" ] || \
              [ "$APK_VERSION_NAME" != "$GRADLE_VERSION_NAME" ]; then
-            echo "Mismatch between APK badging and Gradle metadata!" >&2
+            echo "::error::Mismatch between APK badging and Gradle metadata!"
             exit 1
           fi
 
-          APK_SHA256=$(sha256sum "$RELEASE_APK" | awk '{print $1}')
-          APK_SIZE=$(stat -c%s "$RELEASE_APK")
+          if [ "v${APK_VERSION_NAME}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match versionName ${APK_VERSION_NAME} in app/build.gradle.kts."
+            exit 1
+          fi
+
+          mkdir -p release-bundle
+          NAMED_APK="release-bundle/KozoEdge-${GITHUB_REF_NAME}.apk"
+          cp "$RELEASE_APK" "$NAMED_APK"
+
+          APK_SHA256=$(sha256sum "$NAMED_APK" | awk '{print $1}')
+          APK_SIZE=$(stat -c%s "$NAMED_APK")
 
           jq -n \
             --arg tag "${GITHUB_REF_NAME}" \
             --arg packageName "$APK_PACKAGE" \
             --argjson versionCode "$APK_VERSION_CODE" \
             --arg versionName "$APK_VERSION_NAME" \
-            --arg apkFile "$(basename "$RELEASE_APK")" \
+            --arg apkFile "$(basename "$NAMED_APK")" \
             --arg apkSha256 "$APK_SHA256" \
             --argjson apkSizeBytes "$APK_SIZE" \
             '{
@@ -131,17 +156,68 @@ jobs:
               apkFile: $apkFile,
               apkSha256: $apkSha256,
               apkSizeBytes: $apkSizeBytes
-            }' > meta.json
+            }' > release-bundle/meta.json
 
-          cat meta.json
+          cat release-bundle/meta.json
 
-      - name: Upload meta.json artifact (tag pushes)
+      - name: Upload release bundle for GitHub Release (tag pushes)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
         with:
-          name: kozoedge-release-meta
-          path: meta.json
+          name: kozoedge-release-bundle
+          path: release-bundle/
 
       - name: Clean up temporary keystore
         if: always() && steps.signing.outputs.has_signing == 'true'
         run: rm -f "${{ steps.signing.outputs.keystore_path }}"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: kozoedge-release-bundle
+          path: release-bundle
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          APK_PATH="release-bundle/KozoEdge-${TAG}.apk"
+          META_PATH="release-bundle/meta.json"
+          SHA256=$(jq -r '.apkSha256' "$META_PATH")
+          PKG=$(jq -r '.packageName' "$META_PATH")
+          VCODE=$(jq -r '.versionCode' "$META_PATH")
+          VNAME=$(jq -r '.versionName' "$META_PATH")
+
+          NOTES=$(cat <<EOF
+          ## KozoEdge ${TAG}
+
+          - **Package**: \`${PKG}\`
+          - **Version**: \`${VNAME}\` (\`versionCode = ${VCODE}\`)
+          - **APK SHA-256**: \`${SHA256}\`
+
+          ### Assets
+          - \`KozoEdge-${TAG}.apk\` — Signed, R8-minified release APK (no bundled \`.litertlm\` weights)
+          - \`meta.json\` — CI-generated release metadata extracted from \`aapt2\` and Gradle
+          EOF
+          )
+
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" "$META_PATH" --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "$TAG" "$APK_PATH" "$META_PATH" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "KozoEdge ${TAG}" \
+              --notes "$NOTES" \
+              --generate-notes
+          fi
