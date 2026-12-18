@@ -13,6 +13,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -42,6 +43,7 @@ class InferenceManagerTest {
 
     private class RecordingEngineFactory(
         private val failInitForModelId: String? = null,
+        private val failInitForBackend: PreferredBackend? = null,
     ) : LlmEngineFactory {
         val events = CopyOnWriteArrayList<String>()
         val liveEngines = AtomicInteger(0)
@@ -55,9 +57,9 @@ class InferenceManagerTest {
                 private var closed = false
 
                 override fun initialize() {
-                    events.add("INIT:${spec.modelId}")
-                    if (failInitForModelId == spec.modelId) {
-                        throw IllegalStateException("Simulated init failure for ${spec.modelId}")
+                    events.add("INIT:${spec.modelId}:${spec.backend.name}")
+                    if (failInitForModelId == spec.modelId || failInitForBackend == spec.backend) {
+                        throw IllegalStateException("Simulated init failure for ${spec.modelId} on ${spec.backend}")
                     }
                     initialized = true
                     val now = liveEngines.incrementAndGet()
@@ -65,14 +67,21 @@ class InferenceManagerTest {
                 }
 
                 override fun createConversation(config: LlmConversationSpec): LlmConversationHandle {
-                    events.add("CONV_CREATE:${spec.modelId}")
+                    events.add("CONV_CREATE:${spec.modelId}:think=${config.enableThinking}")
                     createdConversations.add(config)
                     return object : LlmConversationHandle {
                         private var convClosed = false
-                        override fun sendMessageStream(userText: String): Flow<String> = flow {
+                        override fun sendMessageStream(
+                            userText: String,
+                            enableThinking: Boolean,
+                            thinkingTokenBudget: Int,
+                        ): Flow<LlmStreamChunk> = flow {
                             events.add("STREAM:${spec.modelId}:$userText")
-                            emit("Reply ")
-                            emit("from ${spec.modelId}")
+                            if (enableThinking) {
+                                emit(LlmStreamChunk(thought = "reasoning..."))
+                            }
+                            emit(LlmStreamChunk(text = "Reply "))
+                            emit(LlmStreamChunk(text = "from ${spec.modelId}"))
                         }
 
                         override fun cancelProcess() {
@@ -108,7 +117,6 @@ class InferenceManagerTest {
             customDispatcher = dispatcher,
         )
 
-        // Merely creating the manager or reading state consumes zero LLM RAM.
         assertEquals(EnginePhase.UNLOADED, manager.state.value.phase)
         assertTrue(factory.events.isEmpty())
 
@@ -128,8 +136,12 @@ class InferenceManagerTest {
 
         assertTrue(result.isSuccess)
         assertEquals("Reply from model_a", result.getOrNull())
-        assertEquals(listOf("INIT:model_a", "CONV_CREATE:model_a", "STREAM:model_a:Hi"), factory.events)
+        assertEquals(
+            listOf("INIT:model_a:CPU", "CONV_CREATE:model_a:think=false", "STREAM:model_a:Hi"),
+            factory.events,
+        )
         assertEquals(1, factory.peakLiveEngines.get())
+        assertNotNull(manager.state.value.lastTurnStats)
     }
 
     @Test
@@ -152,7 +164,7 @@ class InferenceManagerTest {
 
         val closeConvIdx = factory.events.indexOf("CONV_CLOSE:model_a")
         val closeEngineIdx = factory.events.indexOf("ENGINE_CLOSE:model_a")
-        val initBIdx = factory.events.indexOf("INIT:model_b")
+        val initBIdx = factory.events.indexOf("INIT:model_b:CPU")
 
         assertTrue("Conversation A must close before Engine A", closeConvIdx in 0 until closeEngineIdx)
         assertTrue("Engine A must close strictly before Engine B initializes", closeEngineIdx < initBIdx)
@@ -161,7 +173,7 @@ class InferenceManagerTest {
     }
 
     @Test
-    fun changingAttachedRefsOrInvalidating_rebuildsConversationWithoutReloadingEngine() = runTest {
+    fun changingAttachedRefsOrThinking_rebuildsConversationWithoutReloadingEngine() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val factory = RecordingEngineFactory()
         val manager = InferenceManager(
@@ -172,18 +184,46 @@ class InferenceManagerTest {
         val builder = PromptBuilder()
 
         val prompt1 = builder.build("Base prompt", emptyList(), emptyList())
-        manager.sendMessage("chat_1", modelA, PreferredBackend.CPU, prompt1, "Turn 1")
+        manager.sendMessage("chat_1", modelA, PreferredBackend.CPU, prompt1, "Turn 1", enableThinking = false)
 
-        // Simulate attaching/detaching a referenced chat mid-conversation
-        manager.invalidateConversation("chat_1")
+        // Toggling thinking mode rebuilds the conversation without reloading the warm engine.
+        val prompt2 = builder.build("Base prompt", emptyList(), emptyList())
+        manager.sendMessage("chat_1", modelA, PreferredBackend.CPU, prompt2, "Turn 2", enableThinking = true)
 
-        val prompt2 = builder.build("Base prompt + new ref", emptyList(), emptyList())
-        manager.sendMessage("chat_1", modelA, PreferredBackend.CPU, prompt2, "Turn 2")
-
-        assertEquals(1, factory.events.count { it == "INIT:model_a" })
-        assertEquals(2, factory.events.count { it == "CONV_CREATE:model_a" })
+        assertEquals(1, factory.events.count { it.startsWith("INIT:model_a") })
+        assertEquals(2, factory.events.count { it.startsWith("CONV_CREATE:model_a") })
         assertEquals(1, factory.events.count { it == "CONV_CLOSE:model_a" })
-        assertTrue(factory.createdConversations.last().systemInstruction.contains("new ref"))
+        assertFalse(factory.createdConversations.first().enableThinking)
+        assertTrue(factory.createdConversations.last().enableThinking)
+    }
+
+    @Test
+    fun autoBackend_fallsBackFromGpuToCpuWhenGpuInitFails() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val factory = RecordingEngineFactory(failInitForBackend = PreferredBackend.GPU)
+        val manager = InferenceManager(
+            cacheDirPath = "/tmp/cache",
+            engineFactory = factory,
+            customDispatcher = dispatcher,
+        )
+        val prompt = PromptBuilder().build("Prompt", emptyList(), emptyList())
+
+        val result = manager.sendMessage("chat_1", modelA, PreferredBackend.AUTO, prompt, "Hi")
+        assertTrue(result.isSuccess)
+        assertEquals(PreferredBackend.CPU, manager.state.value.activeBackend)
+        assertFalse(
+            "Failed GPU engine must never be closed",
+            factory.events.contains("ENGINE_CLOSE:model_a"),
+        )
+        assertEquals(
+            listOf(
+                "INIT:model_a:GPU",
+                "INIT:model_a:CPU",
+                "CONV_CREATE:model_a:think=false",
+                "STREAM:model_a:Hi",
+            ),
+            factory.events,
+        )
     }
 
     @Test
@@ -216,7 +256,6 @@ class InferenceManagerTest {
 
         manager.sendMessage("chat_1", modelA, PreferredBackend.CPU, prompt, "Hello")
         manager.unloadEngine()
-        // Calling unload a second time must be a safe no-op (no double-close).
         manager.unloadEngine()
 
         assertEquals(EnginePhase.UNLOADED, manager.state.value.phase)

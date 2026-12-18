@@ -94,15 +94,22 @@ class KozoEdgeViewModel(application: Application) : AndroidViewModel(application
     companion object {
         val CURATED_CATALOG: List<CuratedModelCatalogItem> = listOf(
             CuratedModelCatalogItem(
-                displayName = "Qwen3 0.6B (.litertlm)",
-                description = "Compact ~0.6 GB model for fast CPU/GPU offline chat.",
-                approxSizeLabel = "~600 MB",
+                displayName = "Qwen3 0.6B INT4 Fast (.litertlm)",
+                description = "Fastest ~328 MB INT4 build with GPU composite ops (recommended for mobile).",
+                approxSizeLabel = "~328 MB",
+                sourceUrl = "https://huggingface.co/litert-community/Qwen3-0.6B/resolve/main/Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm",
+                maxContextTokens = 2048,
+            ),
+            CuratedModelCatalogItem(
+                displayName = "Qwen3 0.6B INT8 (.litertlm)",
+                description = "Compact ~586 MB dynamic INT8 build for CPU/GPU offline chat.",
+                approxSizeLabel = "~586 MB",
                 sourceUrl = "https://huggingface.co/litert-community/Qwen3-0.6B/resolve/main/Qwen3-0.6B.litertlm",
                 maxContextTokens = 4096,
             ),
             CuratedModelCatalogItem(
                 displayName = "Gemma 4 E2B IT (.litertlm)",
-                description = "Capable ~2.6 GB multimodal-ready instruct model for CPU/GPU.",
+                description = "Capable ~2.6 GB instruct model for higher-RAM phones.",
                 approxSizeLabel = "~2.6 GB",
                 sourceUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
                 maxContextTokens = 4096,
@@ -299,8 +306,9 @@ class KozoEdgeViewModel(application: Application) : AndroidViewModel(application
                 )
                 val modelsById = repository.getModels().associateBy { it.id }
                 val activeModel = resolver.resolve(chat, null, settings, modelsById).resolvedModel
-                val maxTokens = activeModel?.maxContextTokens
+                val modelMax = activeModel?.maxContextTokens
                     ?: PromptBuilder.DEFAULT_MAX_CONTEXT_TOKENS
+                val maxTokens = minOf(modelMax, settings.maxContextOverrideTokens)
                 val built = promptBuilder.build(
                     chatSystemPrompt = chat.systemPrompt,
                     referencedChats = resolvedRefs,
@@ -374,10 +382,34 @@ class KozoEdgeViewModel(application: Application) : AndroidViewModel(application
         val target = state.resolution.resolvedModel ?: return
         keepWarmChatIds.update { it - chatId }
         viewModelScope.launch {
-            inferenceManager.switchModel(target, state.settings.preferredBackend)
-                .onFailure { err ->
-                    statusBannerMessage.value = err.message ?: "Failed to switch model"
-                }
+            val effectiveContext = minOf(target.maxContextTokens, state.settings.maxContextOverrideTokens)
+            inferenceManager.switchModel(
+                model = target,
+                backend = state.settings.preferredBackend,
+                cpuThreadCount = state.settings.cpuThreadCount,
+                maxContextTokens = effectiveContext,
+            ).onFailure { err ->
+                statusBannerMessage.value = err.message ?: "Failed to switch model"
+            }
+        }
+    }
+
+    fun warmupResolvedModel() {
+        val state = uiState.value
+        val target = state.resolution.resolvedModel ?: return
+        if (state.engineState.isLoaded || state.engineState.phase == com.kozo.kozoedge.inference.EnginePhase.LOADING) {
+            return
+        }
+        viewModelScope.launch {
+            val effectiveContext = minOf(target.maxContextTokens, state.settings.maxContextOverrideTokens)
+            inferenceManager.switchModel(
+                model = target,
+                backend = state.settings.preferredBackend,
+                cpuThreadCount = state.settings.cpuThreadCount,
+                maxContextTokens = effectiveContext,
+            ).onFailure { err ->
+                statusBannerMessage.value = err.message ?: "Failed to warm up model"
+            }
         }
     }
 
@@ -387,14 +419,17 @@ class KozoEdgeViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             repository.updateChatModel(chatId, model.id)
             keepWarmChatIds.update { it - chatId }
-            // If an engine is already warm and differs from the newly chosen model, switch now
-            // and discard the old Conversation so the next turn replays Room history cleanly.
             val warmId = inferenceManager.state.value.loadedModelId
             if (warmId != null && warmId != model.id) {
-                inferenceManager.switchModel(model, state.settings.preferredBackend)
-                    .onFailure { err ->
-                        statusBannerMessage.value = err.message ?: "Failed to switch model"
-                    }
+                val effectiveContext = minOf(model.maxContextTokens, state.settings.maxContextOverrideTokens)
+                inferenceManager.switchModel(
+                    model = model,
+                    backend = state.settings.preferredBackend,
+                    cpuThreadCount = state.settings.cpuThreadCount,
+                    maxContextTokens = effectiveContext,
+                ).onFailure { err ->
+                    statusBannerMessage.value = err.message ?: "Failed to switch model"
+                }
             } else {
                 inferenceManager.invalidateConversation(chatId)
             }
@@ -438,6 +473,8 @@ class KozoEdgeViewModel(application: Application) : AndroidViewModel(application
                 return@launch
             }
 
+            val effectiveContext = minOf(chosenModel.maxContextTokens, settings.maxContextOverrideTokens)
+
             // Capture Room history BEFORE appending the new user turn so ConversationConfig.initialMessages
             // replays prior turns and sendMessageStream sends the new user turn once.
             val priorHistory = repository.getMessages(chat.id)
@@ -450,7 +487,7 @@ class KozoEdgeViewModel(application: Application) : AndroidViewModel(application
                 referencedChats = resolvedRefs,
                 historyMessages = priorHistory,
                 pendingUserMessage = text,
-                maxContextTokens = chosenModel.maxContextTokens,
+                maxContextTokens = effectiveContext,
                 outputReserveTokens = settings.outputReserveTokens,
             )
             liveBudget.value = builtPrompt.budget
@@ -474,6 +511,9 @@ class KozoEdgeViewModel(application: Application) : AndroidViewModel(application
                 builtPrompt = builtPrompt,
                 userText = text,
                 maxOutputTokens = settings.outputReserveTokens,
+                enableThinking = settings.enableThinking,
+                cpuThreadCount = settings.cpuThreadCount,
+                maxContextTokens = effectiveContext,
             )
 
             result.onSuccess { replyText ->
@@ -687,6 +727,38 @@ class KozoEdgeViewModel(application: Application) : AndroidViewModel(application
                 inferenceManager.unloadEngine()
                 statusBannerMessage.value =
                     "Switched backend to ${backend.name}. Model will reload on next Send."
+            }
+        }
+    }
+
+    fun setEnableThinking(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setEnableThinking(enabled)
+            inferenceManager.invalidateConversation()
+            statusBannerMessage.value = if (enabled) {
+                "Thinking Mode ON (slower, shows reasoning)."
+            } else {
+                "Fast Mode ON (thinking disabled for quicker replies)."
+            }
+        }
+    }
+
+    fun setCpuThreadCount(threads: Int) {
+        viewModelScope.launch {
+            repository.setCpuThreadCount(threads)
+            if (inferenceManager.state.value.isLoaded) {
+                inferenceManager.unloadEngine()
+                statusBannerMessage.value = "Updated CPU threads. Model will reload on next Send."
+            }
+        }
+    }
+
+    fun setMaxContextOverrideTokens(tokens: Int) {
+        viewModelScope.launch {
+            repository.setMaxContextOverrideTokens(tokens)
+            if (inferenceManager.state.value.isLoaded) {
+                inferenceManager.unloadEngine()
+                statusBannerMessage.value = "Updated context window to $tokens tokens. Model will reload on next Send."
             }
         }
     }

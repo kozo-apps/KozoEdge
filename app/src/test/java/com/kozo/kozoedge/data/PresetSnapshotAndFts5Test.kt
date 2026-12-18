@@ -41,6 +41,18 @@ private class InMemorySettingsRepository : AppSettingsRepository {
     override suspend fun setPreferredBackend(backend: PreferredBackend) {
         state.value = state.value.copy(preferredBackend = backend)
     }
+
+    override suspend fun setEnableThinking(enabled: Boolean) {
+        state.value = state.value.copy(enableThinking = enabled)
+    }
+
+    override suspend fun setCpuThreadCount(threads: Int) {
+        state.value = state.value.copy(cpuThreadCount = threads)
+    }
+
+    override suspend fun setMaxContextOverrideTokens(tokens: Int) {
+        state.value = state.value.copy(maxContextOverrideTokens = tokens)
+    }
 }
 
 private class JvmTestContext : ContextWrapper(null) {

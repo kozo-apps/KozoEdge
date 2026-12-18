@@ -2,6 +2,8 @@ package com.kozo.kozoedge.ui.settings
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -43,7 +45,7 @@ import com.kozo.kozoedge.data.settings.PreferredBackend
 import com.kozo.kozoedge.ui.KozoEdgeUiState
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     modifier: Modifier = Modifier,
@@ -53,6 +55,9 @@ fun SettingsScreen(
     onSetAutoUnload: (Boolean) -> Unit,
     onSetOutputReserve: (Int) -> Unit,
     onSetPreferredBackend: (PreferredBackend) -> Unit,
+    onSetEnableThinking: (Boolean) -> Unit,
+    onSetCpuThreadCount: (Int) -> Unit,
+    onSetMaxContextOverrideTokens: (Int) -> Unit,
     onExportBackup: () -> Unit,
     onClearBackupPreview: () -> Unit,
 ) {
@@ -122,7 +127,107 @@ fun SettingsScreen(
                 }
             }
 
-            // Lifecycle & Backend
+            // Performance & Speed Controls
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Text(
+                            text = "Speed & Hardware Acceleration",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Thinking Mode (Reasoning)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = "Off = up to 10x faster replies on Qwen3 and thinking models by skipping hidden reasoning tokens.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = uiState.settings.enableThinking,
+                                onCheckedChange = onSetEnableThinking,
+                            )
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Inference Backend",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "AUTO tries GPU first (3–6x faster on Adreno/Mali/Tensor) and falls back to CPU automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PreferredBackend.entries.forEach { backend ->
+                                    FilterChip(
+                                        selected = uiState.settings.preferredBackend == backend,
+                                        onClick = { onSetPreferredBackend(backend) },
+                                        label = { Text(backend.name) },
+                                    )
+                                }
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "CPU Threads (used on CPU / AUTO fallback)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(0 to "Engine Auto", 2 to "2", 4 to "4 (Recommended)", 6 to "6", 8 to "8").forEach { (count, label) ->
+                                    FilterChip(
+                                        selected = uiState.settings.cpuThreadCount == count,
+                                        onClick = { onSetCpuThreadCount(count) },
+                                        label = { Text(label) },
+                                    )
+                                }
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Max Context Window Cap (KV Cache)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "Smaller KV caches load faster and use less RAM on mid-range phones.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(1024 to "1024", 2048 to "2048 (Fast)", 4096 to "4096").forEach { (tokens, label) ->
+                                    FilterChip(
+                                        selected = uiState.settings.maxContextOverrideTokens == tokens,
+                                        onClick = { onSetMaxContextOverrideTokens(tokens) },
+                                        label = { Text(label) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Lifecycle & Output Reserve
             item {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(
@@ -152,55 +257,30 @@ fun SettingsScreen(
                             )
                         }
 
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                text = "Inference Backend",
+                                text = "Output Reserve Tokens: ${uiState.settings.outputReserveTokens}",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PreferredBackend.entries.forEach { backend ->
-                                    FilterChip(
-                                        selected = uiState.settings.preferredBackend == backend,
-                                        onClick = { onSetPreferredBackend(backend) },
-                                        label = { Text(backend.name) },
+                            Text(
+                                text = "Tokens reserved for the model's reply before older current-chat turns are trimmed.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Slider(
+                                value = uiState.settings.outputReserveTokens.toFloat(),
+                                onValueChange = { raw ->
+                                    val stepped = ((raw / 64f).roundToInt() * 64).coerceIn(
+                                        AppSettings.MIN_OUTPUT_RESERVE_TOKENS,
+                                        AppSettings.MAX_OUTPUT_RESERVE_TOKENS,
                                     )
-                                }
-                            }
+                                    onSetOutputReserve(stepped)
+                                },
+                                valueRange = AppSettings.MIN_OUTPUT_RESERVE_TOKENS.toFloat()..
+                                    AppSettings.MAX_OUTPUT_RESERVE_TOKENS.toFloat(),
+                            )
                         }
-                    }
-                }
-            }
-
-            // Output Reserve Slider
-            item {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = "Output Reserve Tokens: ${uiState.settings.outputReserveTokens}",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = "Tokens reserved for the model's reply before older current-chat turns are trimmed.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Slider(
-                            value = uiState.settings.outputReserveTokens.toFloat(),
-                            onValueChange = { raw ->
-                                val stepped = ((raw / 64f).roundToInt() * 64).coerceIn(
-                                    AppSettings.MIN_OUTPUT_RESERVE_TOKENS,
-                                    AppSettings.MAX_OUTPUT_RESERVE_TOKENS,
-                                )
-                                onSetOutputReserve(stepped)
-                            },
-                            valueRange = AppSettings.MIN_OUTPUT_RESERVE_TOKENS.toFloat()..
-                                AppSettings.MAX_OUTPUT_RESERVE_TOKENS.toFloat(),
-                        )
                     }
                 }
             }
