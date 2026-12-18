@@ -22,11 +22,7 @@ object StarterPresets {
             id = DEFAULT_ASSISTANT_ID,
             name = "Default Assistant",
             type = PresetType.DEFAULT,
-            systemPrompt = """
-                You are KozoEdge, a private, offline-first local AI assistant running directly on the user's Android device.
-                Give clear, accurate, concise, and practical answers. When information is uncertain or unavailable offline, say so honestly instead of inventing details.
-                Format structured responses with short headings or bullet points for easy mobile reading, and ask a brief clarifying question only when truly necessary.
-            """.trimIndent(),
+            systemPrompt = "You are KozoEdge, a private offline Android AI assistant. Give clear, concise, practical answers. If unsure offline, say so honestly.",
             defaultModelId = null,
         ),
         PresetEntity(

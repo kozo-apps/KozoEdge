@@ -3,6 +3,7 @@ package com.kozo.kozoedge.inference
 import com.kozo.kozoedge.data.db.ModelEntity
 import com.kozo.kozoedge.data.settings.PreferredBackend
 import com.kozo.kozoedge.domain.BuiltConversationPrompt
+import com.kozo.kozoedge.domain.TokenEstimator
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -31,14 +32,25 @@ enum class EnginePhase {
     ERROR,
 }
 
+data class TurnPerformanceStats(
+    val ttftMs: Long,
+    val totalMs: Long,
+    val estimatedTokens: Int,
+    val tokensPerSecond: Double,
+    val backendLabel: String,
+)
+
 data class InferenceEngineState(
     val phase: EnginePhase = EnginePhase.UNLOADED,
     val loadedModelId: String? = null,
     val loadedModelName: String? = null,
     val loadedModelPath: String? = null,
+    val activeBackend: PreferredBackend? = null,
     val activeChatId: String? = null,
     val streamingChatId: String? = null,
     val streamingText: String = "",
+    val streamingThought: String = "",
+    val lastTurnStats: TurnPerformanceStats? = null,
     val lastError: String? = null,
 ) {
     val isLoaded: Boolean
@@ -48,10 +60,19 @@ data class InferenceEngineState(
         get() = phase == EnginePhase.GENERATING
 }
 
+private data class EngineSignature(
+    val modelId: String,
+    val modelPath: String,
+    val requestedBackend: PreferredBackend,
+    val cpuThreadCount: Int,
+    val maxNumTokens: Int,
+)
+
 private data class ConversationSignature(
     val chatId: String,
     val modelId: String,
     val systemInstructionHash: Int,
+    val enableThinking: Boolean,
 )
 
 /**
@@ -63,15 +84,16 @@ private data class ConversationSignature(
  * - At most one LiteRT-LM engine exists in RAM at any moment; switching models cancels active
  *   streaming, closes the conversation and engine cleanly, and ONLY THEN calls `initialize()`
  *   on the next model.
+ * - `PreferredBackend.AUTO` tries GPU first and automatically falls back to CPU if GPU
+ *   initialization or first-turn execution fails, without double-closing failed engines.
  * - Lazy-loading: opening a chat never invokes this manager; loading occurs only on Send or
- *   explicit user Switch/Load.
- * - Mid-conversation `chat_refs` edits call [invalidateConversation] so the active conversation
- *   is discarded and rebuilt with fresh `systemInstruction` and `initialMessages` on the next turn.
+ *   explicit user Switch/Warm-up.
  */
 class InferenceManager(
     private val cacheDirPath: String,
     private val engineFactory: LlmEngineFactory = LiteRtLmEngineFactory(),
     customDispatcher: CoroutineDispatcher? = null,
+    private val nanoClock: () -> Long = { System.nanoTime() },
 ) {
     private val ownedDispatcher: ExecutorCoroutineDispatcher? =
         if (customDispatcher == null) {
@@ -87,6 +109,7 @@ class InferenceManager(
     private val lifecycleMutex = Mutex()
 
     private var activeEngine: LlmEngineHandle? = null
+    private var activeEngineSig: EngineSignature? = null
     private var activeConversation: LlmConversationHandle? = null
     private var activeConversationSig: ConversationSignature? = null
     private var activeStreamJob: Job? = null
@@ -104,10 +127,17 @@ class InferenceManager(
     suspend fun switchModel(
         model: ModelEntity,
         backend: PreferredBackend,
+        cpuThreadCount: Int = 4,
+        maxContextTokens: Int = model.maxContextTokens,
     ): Result<Unit> = withContext(engineDispatcher) {
         lifecycleMutex.withLock {
             runCatching {
-                ensureModelLoadedLocked(model, backend)
+                ensureModelLoadedLocked(
+                    model = model,
+                    requestedBackend = backend,
+                    cpuThreadCount = cpuThreadCount,
+                    maxContextTokens = maxContextTokens,
+                )
             }.onFailure { err ->
                 if (err is CancellationException) throw err
                 _state.update {
@@ -122,8 +152,10 @@ class InferenceManager(
 
     /**
      * Lazy-loads [model] if not already warm, ensures the active [LlmConversationHandle] matches
-     * [chatId] and [builtPrompt.systemInstruction] (rebuilding with Room history if the chat,
-     * model, or attached `chat_refs` changed), and streams tokens for [userText].
+     * [chatId], [builtPrompt.systemInstruction], and [enableThinking], and streams tokens for [userText].
+     *
+     * When [backend] is [PreferredBackend.AUTO] and a GPU conversation fails on first execution
+     * (for example, missing OpenCL library on older devices), transparently falls back to CPU once.
      */
     suspend fun sendMessage(
         chatId: String,
@@ -132,87 +164,30 @@ class InferenceManager(
         builtPrompt: BuiltConversationPrompt,
         userText: String,
         maxOutputTokens: Int? = null,
+        enableThinking: Boolean = false,
+        cpuThreadCount: Int = 4,
+        maxContextTokens: Int = model.maxContextTokens,
         onToken: suspend (accumulatedText: String) -> Unit = {},
     ): Result<String> = withContext(engineDispatcher) {
         lifecycleMutex.withLock {
             try {
-                ensureModelLoadedLocked(model, backend)
-
-                val desiredSig = ConversationSignature(
-                    chatId = chatId,
-                    modelId = model.id,
-                    systemInstructionHash = builtPrompt.systemInstruction.hashCode(),
+                ensureModelLoadedLocked(
+                    model = model,
+                    requestedBackend = backend,
+                    cpuThreadCount = cpuThreadCount,
+                    maxContextTokens = maxContextTokens,
                 )
-
-                val conversation = if (
-                    activeConversation != null && activeConversationSig == desiredSig
-                ) {
-                    activeConversation!!
-                } else {
-                    closeConversationLocked()
-                    val engine = checkNotNull(activeEngine) { "Engine unexpectedly null after load" }
-                    val created = engine.createConversation(
-                        LlmConversationSpec(
-                            systemInstruction = builtPrompt.systemInstruction,
-                            initialHistory = builtPrompt.initialHistory,
-                            maxOutputTokens = maxOutputTokens,
-                        ),
-                    )
-                    activeConversation = created
-                    activeConversationSig = desiredSig
-                    _state.update { it.copy(activeChatId = chatId) }
-                    created
-                }
-
-                _state.update {
-                    it.copy(
-                        phase = EnginePhase.GENERATING,
-                        activeChatId = chatId,
-                        streamingChatId = chatId,
-                        streamingText = "",
-                        lastError = null,
-                    )
-                }
-
-                val accumulator = StringBuilder()
-                isStreamActive = true
-                val streamJob = scope.launch(engineDispatcher) {
-                    conversation.sendMessageStream(userText).collect { chunk ->
-                        accumulator.append(chunk)
-                        val currentText = accumulator.toString()
-                        _state.update { it.copy(streamingText = currentText) }
-                        onToken(currentText)
-                    }
-                }
-                activeStreamJob = streamJob
-
-                try {
-                    streamJob.join()
-                } finally {
-                    isStreamActive = false
-                    activeStreamJob = null
-                }
-
-                if (streamJob.isCancelled && accumulator.isEmpty()) {
-                    _state.update {
-                        it.copy(
-                            phase = if (activeEngine != null) EnginePhase.READY else EnginePhase.UNLOADED,
-                            streamingChatId = null,
-                            streamingText = "",
-                        )
-                    }
-                    return@withLock Result.success("")
-                }
-
-                val finalReply = accumulator.toString()
-                _state.update {
-                    it.copy(
-                        phase = if (activeEngine != null) EnginePhase.READY else EnginePhase.UNLOADED,
-                        streamingChatId = null,
-                        streamingText = "",
-                    )
-                }
-                Result.success(finalReply)
+                val reply = runTurnLocked(
+                    chatId = chatId,
+                    model = model,
+                    builtPrompt = builtPrompt,
+                    userText = userText,
+                    maxOutputTokens = maxOutputTokens,
+                    enableThinking = enableThinking,
+                    cpuThreadCount = cpuThreadCount,
+                    onToken = onToken,
+                )
+                Result.success(reply)
             } catch (e: CancellationException) {
                 cancelStreamingSignal()
                 _state.update {
@@ -220,15 +195,57 @@ class InferenceManager(
                         phase = if (activeEngine != null) EnginePhase.READY else EnginePhase.UNLOADED,
                         streamingChatId = null,
                         streamingText = "",
+                        streamingThought = "",
                     )
                 }
                 throw e
             } catch (e: Exception) {
+                // If AUTO picked GPU and execution failed (e.g. OpenCL runtime error on first reply),
+                // cleanly release GPU and retry once on CPU.
+                val wasAutoGpu = backend == PreferredBackend.AUTO &&
+                    activeEngine?.spec?.backend == PreferredBackend.GPU
+                if (wasAutoGpu) {
+                    try {
+                        ensureModelLoadedLocked(
+                            model = model,
+                            requestedBackend = PreferredBackend.CPU,
+                            cpuThreadCount = cpuThreadCount,
+                            maxContextTokens = maxContextTokens,
+                            overrideSigBackend = PreferredBackend.AUTO,
+                        )
+                        val fallbackReply = runTurnLocked(
+                            chatId = chatId,
+                            model = model,
+                            builtPrompt = builtPrompt,
+                            userText = userText,
+                            maxOutputTokens = maxOutputTokens,
+                            enableThinking = enableThinking,
+                            cpuThreadCount = cpuThreadCount,
+                            onToken = onToken,
+                        )
+                        return@withLock Result.success(fallbackReply)
+                    } catch (fallbackErr: CancellationException) {
+                        throw fallbackErr
+                    } catch (fallbackErr: Exception) {
+                        _state.update {
+                            it.copy(
+                                phase = if (activeEngine != null) EnginePhase.READY else EnginePhase.ERROR,
+                                streamingChatId = null,
+                                streamingText = "",
+                                streamingThought = "",
+                                lastError = fallbackErr.message ?: "Inference failed",
+                            )
+                        }
+                        return@withLock Result.failure(fallbackErr)
+                    }
+                }
+
                 _state.update {
                     it.copy(
                         phase = if (activeEngine != null) EnginePhase.READY else EnginePhase.ERROR,
                         streamingChatId = null,
                         streamingText = "",
+                        streamingThought = "",
                         lastError = e.message ?: "Inference failed",
                     )
                 }
@@ -237,10 +254,156 @@ class InferenceManager(
         }
     }
 
+    private suspend fun runTurnLocked(
+        chatId: String,
+        model: ModelEntity,
+        builtPrompt: BuiltConversationPrompt,
+        userText: String,
+        maxOutputTokens: Int?,
+        enableThinking: Boolean,
+        cpuThreadCount: Int,
+        onToken: suspend (accumulatedText: String) -> Unit,
+    ): String {
+        val desiredSig = ConversationSignature(
+            chatId = chatId,
+            modelId = model.id,
+            systemInstructionHash = builtPrompt.systemInstruction.hashCode(),
+            enableThinking = enableThinking,
+        )
+
+        val conversation = if (
+            activeConversation != null && activeConversationSig == desiredSig
+        ) {
+            activeConversation!!
+        } else {
+            closeConversationLocked()
+            val engine = checkNotNull(activeEngine) { "Engine unexpectedly null after load" }
+            val created = engine.createConversation(
+                LlmConversationSpec(
+                    systemInstruction = builtPrompt.systemInstruction,
+                    initialHistory = builtPrompt.initialHistory,
+                    maxOutputTokens = maxOutputTokens,
+                    enableThinking = enableThinking,
+                ),
+            )
+            activeConversation = created
+            activeConversationSig = desiredSig
+            _state.update { it.copy(activeChatId = chatId) }
+            created
+        }
+
+        _state.update {
+            it.copy(
+                phase = EnginePhase.GENERATING,
+                activeChatId = chatId,
+                streamingChatId = chatId,
+                streamingText = "",
+                streamingThought = "",
+                lastError = null,
+            )
+        }
+
+        val startNanos = nanoClock()
+        var firstVisibleNanos = -1L
+        val accumulator = StringBuilder()
+        val thoughtAccumulator = StringBuilder()
+        var streamFailure: Throwable? = null
+
+        isStreamActive = true
+        val streamJob = scope.launch(engineDispatcher) {
+            try {
+                conversation.sendMessageStream(
+                    userText = userText,
+                    enableThinking = enableThinking,
+                ).collect { chunk ->
+                    if (chunk.thought.isNotEmpty()) {
+                        thoughtAccumulator.append(chunk.thought)
+                    }
+                    if (chunk.text.isNotEmpty()) {
+                        if (firstVisibleNanos < 0L) {
+                            firstVisibleNanos = nanoClock()
+                        }
+                        accumulator.append(chunk.text)
+                    }
+                    val currentText = accumulator.toString()
+                    val currentThought = thoughtAccumulator.toString()
+                    _state.update {
+                        it.copy(
+                            streamingText = currentText,
+                            streamingThought = currentThought,
+                        )
+                    }
+                    if (chunk.text.isNotEmpty()) {
+                        onToken(currentText)
+                    }
+                }
+            } catch (t: Throwable) {
+                streamFailure = t
+            }
+        }
+        activeStreamJob = streamJob
+
+        try {
+            streamJob.join()
+        } finally {
+            isStreamActive = false
+            activeStreamJob = null
+        }
+
+        streamFailure?.let { throw it }
+
+        val endNanos = nanoClock()
+        val totalMs = ((endNanos - startNanos) / 1_000_000L).coerceAtLeast(1L)
+        val ttftMs = if (firstVisibleNanos >= startNanos) {
+            ((firstVisibleNanos - startNanos) / 1_000_000L).coerceAtLeast(1L)
+        } else {
+            totalMs
+        }
+
+        if (streamJob.isCancelled && accumulator.isEmpty()) {
+            _state.update {
+                it.copy(
+                    phase = if (activeEngine != null) EnginePhase.READY else EnginePhase.UNLOADED,
+                    streamingChatId = null,
+                    streamingText = "",
+                    streamingThought = "",
+                )
+            }
+            return ""
+        }
+
+        val finalReply = accumulator.toString()
+        val estTokens = TokenEstimator.estimateTextTokens(finalReply + thoughtAccumulator.toString())
+        val decodeMs = (totalMs - ttftMs).coerceAtLeast(1L)
+        val tps = if (estTokens > 0) (estTokens * 1000.0) / decodeMs.toDouble() else 0.0
+        val actualBackend = activeEngine?.spec?.backend ?: PreferredBackend.CPU
+        val backendLabel = if (actualBackend == PreferredBackend.GPU) {
+            "GPU"
+        } else {
+            if (cpuThreadCount > 0) "CPU ${cpuThreadCount}T" else "CPU"
+        }
+
+        _state.update {
+            it.copy(
+                phase = if (activeEngine != null) EnginePhase.READY else EnginePhase.UNLOADED,
+                streamingChatId = null,
+                streamingText = "",
+                streamingThought = "",
+                lastTurnStats = TurnPerformanceStats(
+                    ttftMs = ttftMs,
+                    totalMs = totalMs,
+                    estimatedTokens = estTokens,
+                    tokensPerSecond = tps,
+                    backendLabel = backendLabel,
+                ),
+            )
+        }
+        return finalReply
+    }
+
     /**
      * Generates a concise local summary using the currently warm engine (without loading a new
-     * engine if unloaded). Uses an isolated ephemeral conversation so it never pollutes active
-     * chat history, closing the ephemeral conversation immediately afterward.
+     * engine if unloaded). Always runs with `enableThinking = false` for fast summaries.
      */
     suspend fun generateSummaryIfWarm(
         transcript: String,
@@ -249,18 +412,20 @@ class InferenceManager(
             val engine = activeEngine ?: return@withLock null
             var tempConv: LlmConversationHandle? = null
             try {
-                // Close any active conversation first so only one conversation runs on the engine.
                 closeConversationLocked()
                 tempConv = engine.createConversation(
                     LlmConversationSpec(
                         systemInstruction = "Summarize the following conversation in 3 concise bullet points (under 100 words). Include only factual topics, decisions, and names.",
                         initialHistory = emptyList(),
                         maxOutputTokens = 256,
+                        enableThinking = false,
                     ),
                 )
                 val out = StringBuilder()
-                tempConv.sendMessageStream(transcript).collect { chunk ->
-                    out.append(chunk)
+                tempConv.sendMessageStream(transcript, enableThinking = false).collect { chunk ->
+                    if (chunk.text.isNotEmpty()) {
+                        out.append(chunk.text)
+                    }
                 }
                 Result.success(out.toString().trim())
             } catch (e: CancellationException) {
@@ -273,17 +438,10 @@ class InferenceManager(
         }
     }
 
-    /**
-     * Signals the active LiteRT-LM conversation to stop generating immediately.
-     */
     fun cancelGeneration() {
         cancelStreamingSignal()
     }
 
-    /**
-     * Discards the active conversation when `chat_refs` are attached, modified, or detached
-     * mid-chat so stale context drops out immediately on the next turn while keeping the engine warm.
-     */
     suspend fun invalidateConversation(chatId: String? = null) = withContext(engineDispatcher) {
         lifecycleMutex.withLock {
             if (chatId == null || activeConversationSig?.chatId == chatId) {
@@ -293,11 +451,6 @@ class InferenceManager(
         }
     }
 
-    /**
-     * Cleanly stops any active generation and releases both Conversation and Engine from RAM.
-     * Safe to invoke from background lifecycle callbacks (`auto_unload_on_background`) or
-     * when deleting the currently loaded model file.
-     */
     suspend fun unloadEngine() = withContext(engineDispatcher) {
         lifecycleMutex.withLock {
             releaseAllLocked()
@@ -330,15 +483,21 @@ class InferenceManager(
 
     private suspend fun ensureModelLoadedLocked(
         model: ModelEntity,
-        backend: PreferredBackend,
+        requestedBackend: PreferredBackend,
+        cpuThreadCount: Int,
+        maxContextTokens: Int,
+        overrideSigBackend: PreferredBackend? = null,
     ) {
-        val current = activeEngine
-        if (
-            current != null &&
-            current.spec.modelId == model.id &&
-            current.spec.modelPath == model.filePath &&
-            current.spec.backend == backend
-        ) {
+        val effectiveContext = maxContextTokens.coerceIn(1024, model.maxContextTokens.coerceAtLeast(1024))
+        val desiredSig = EngineSignature(
+            modelId = model.id,
+            modelPath = model.filePath,
+            requestedBackend = overrideSigBackend ?: requestedBackend,
+            cpuThreadCount = cpuThreadCount,
+            maxNumTokens = effectiveContext,
+        )
+
+        if (activeEngine != null && activeEngineSig == desiredSig) {
             return
         }
 
@@ -351,40 +510,61 @@ class InferenceManager(
                 loadedModelId = null,
                 loadedModelName = model.displayName,
                 loadedModelPath = null,
+                activeBackend = null,
                 lastError = null,
             )
         }
 
-        val spec = LlmEngineSpec(
-            modelId = model.id,
-            modelPath = model.filePath,
-            cacheDir = cacheDirPath,
-            maxNumTokens = model.maxContextTokens.coerceAtLeast(1024),
-            backend = backend,
-        )
-        val nextEngine = engineFactory.create(spec)
-        try {
-            nextEngine.initialize()
-            activeEngine = nextEngine
-            _state.value = InferenceEngineState(
-                phase = EnginePhase.READY,
-                loadedModelId = model.id,
-                loadedModelName = model.displayName,
-                loadedModelPath = model.filePath,
-                activeChatId = null,
-                streamingChatId = null,
-                streamingText = "",
-                lastError = null,
-            )
-        } catch (e: Exception) {
-            // Never call close() on an engine whose initialize() threw.
-            activeEngine = null
-            _state.value = InferenceEngineState(
-                phase = EnginePhase.ERROR,
-                lastError = e.message ?: "Failed to initialize ${model.displayName}",
-            )
-            throw e
+        val backendsToTry = when (requestedBackend) {
+            PreferredBackend.AUTO -> listOf(PreferredBackend.GPU, PreferredBackend.CPU)
+            PreferredBackend.GPU -> listOf(PreferredBackend.GPU)
+            PreferredBackend.CPU -> listOf(PreferredBackend.CPU)
         }
+
+        var lastException: Exception? = null
+        for (concreteBackend in backendsToTry) {
+            val spec = LlmEngineSpec(
+                modelId = model.id,
+                modelPath = model.filePath,
+                cacheDir = cacheDirPath,
+                maxNumTokens = effectiveContext,
+                backend = concreteBackend,
+                cpuThreadCount = cpuThreadCount,
+            )
+            val candidate = engineFactory.create(spec)
+            try {
+                candidate.initialize()
+                activeEngine = candidate
+                activeEngineSig = desiredSig
+                _state.value = InferenceEngineState(
+                    phase = EnginePhase.READY,
+                    loadedModelId = model.id,
+                    loadedModelName = model.displayName,
+                    loadedModelPath = model.filePath,
+                    activeBackend = concreteBackend,
+                    activeChatId = null,
+                    streamingChatId = null,
+                    streamingText = "",
+                    streamingThought = "",
+                    lastError = null,
+                )
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Never call close() on an engine whose initialize() threw.
+                lastException = e
+            }
+        }
+
+        activeEngine = null
+        activeEngineSig = null
+        val err = lastException ?: IllegalStateException("Failed to initialize ${model.displayName}")
+        _state.value = InferenceEngineState(
+            phase = EnginePhase.ERROR,
+            lastError = err.message ?: "Failed to initialize ${model.displayName}",
+        )
+        throw err
     }
 
     private suspend fun awaitStreamStopLocked() {
@@ -421,6 +601,7 @@ class InferenceManager(
 
         val engine = activeEngine
         activeEngine = null
+        activeEngineSig = null
         if (engine != null) {
             runCatching { engine.close() }
         }

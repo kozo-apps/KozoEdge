@@ -94,6 +94,8 @@ fun ChatScreen(
     onDetachChatRef: (targetChatId: String) -> Unit,
     onGenerateSummary: (chatId: String) -> Unit,
     onSaveSummary: (chatId: String, summary: String) -> Unit,
+    onToggleThinking: (Boolean) -> Unit,
+    onWarmupModel: () -> Unit,
 ) {
     var showModelSwitcher by remember { mutableStateOf(false) }
     var showAttachChatDialog by remember { mutableStateOf(false) }
@@ -105,9 +107,15 @@ fun ChatScreen(
 
     val isStreamingThisChat = uiState.engineState.isGenerating &&
         uiState.engineState.streamingChatId == selectedChat?.id
+    val isLoadingEngine = uiState.engineState.phase == EnginePhase.LOADING
 
-    LaunchedEffect(uiState.messages.size, uiState.engineState.streamingText.length) {
-        val totalItems = uiState.messages.size + if (isStreamingThisChat) 1 else 0
+    LaunchedEffect(
+        uiState.messages.size,
+        uiState.engineState.streamingText.length,
+        uiState.engineState.streamingThought.length,
+        isLoadingEngine,
+    ) {
+        val totalItems = uiState.messages.size + if (isStreamingThisChat || isLoadingEngine) 1 else 0
         if (totalItems > 0) {
             listState.animateScrollToItem(totalItems - 1)
         }
@@ -151,10 +159,11 @@ fun ChatScreen(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        val backendTag = uiState.engineState.activeBackend?.name?.let { " ($it)" }.orEmpty()
                         val engineBadge = when (uiState.engineState.phase) {
                             EnginePhase.LOADING -> "Loading model..."
-                            EnginePhase.GENERATING -> "Streaming..."
-                            EnginePhase.READY -> "Warm: ${uiState.engineState.loadedModelName}"
+                            EnginePhase.GENERATING -> "Generating$backendTag..."
+                            EnginePhase.READY -> "Warm$backendTag"
                             EnginePhase.UNLOADING -> "Unloading..."
                             EnginePhase.ERROR -> "Engine error"
                             EnginePhase.UNLOADED -> "Lazy (0 MB RAM)"
@@ -191,6 +200,63 @@ fun ChatScreen(
                 onOpenModels = onOpenModels,
             )
             return@Column
+        }
+
+        // Compact speed / mode strip: Fast vs Think toggle, optional Warm-up, and last-turn telemetry
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = !uiState.settings.enableThinking,
+                    onClick = { onToggleThinking(!uiState.settings.enableThinking) },
+                    label = {
+                        Text(
+                            text = if (uiState.settings.enableThinking) "Think: ON" else "Fast Mode",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    },
+                )
+
+                if (!uiState.engineState.isLoaded &&
+                    uiState.engineState.phase != EnginePhase.LOADING &&
+                    uiState.resolution.resolvedModel != null
+                ) {
+                    AssistChip(
+                        onClick = onWarmupModel,
+                        label = {
+                            Text(
+                                text = "Warm up",
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        },
+                    )
+                }
+
+                Spacer(Modifier.weight(1f))
+
+                uiState.engineState.lastTurnStats?.let { stats ->
+                    Text(
+                        text = String.format(
+                            "%.1fs · %.0f tok/s · %s",
+                            stats.ttftMs / 1000.0,
+                            stats.tokensPerSecond,
+                            stats.backendLabel,
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
 
         // Missing-model fallback notice (keeps chat fully readable with old model name shown)
@@ -238,7 +304,7 @@ fun ChatScreen(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (uiState.messages.isEmpty() && !isStreamingThisChat) {
+            if (uiState.messages.isEmpty() && !isStreamingThisChat && !isLoadingEngine) {
                 item {
                     Card(
                         colors = CardDefaults.cardColors(
@@ -256,7 +322,7 @@ fun ChatScreen(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                text = "Chats stay private and isolated by default. Use \"@\" or the attach icon to opt-in reference another chat. The selected .litertlm model loads lazily only when you tap Send.",
+                                text = "Chats stay private and isolated by default. Fast Mode disables slow hidden thinking tokens for snappy replies. Tap \"Warm up\" to preload now, or send directly to lazy-load.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -275,11 +341,27 @@ fun ChatScreen(
                 )
             }
 
-            if (isStreamingThisChat) {
+            if (isLoadingEngine) {
+                item(key = "loading_engine") {
+                    StreamingBubble(
+                        text = "Loading model weights into RAM (first load builds hardware cache; subsequent replies stay warm)...",
+                        thought = "",
+                        modelName = uiState.engineState.loadedModelName ?: activeDisplayModelName,
+                        statusLabel = "loading",
+                    )
+                }
+            } else if (isStreamingThisChat) {
                 item(key = "streaming_reply") {
+                    val statusLabel = when {
+                        uiState.engineState.streamingText.isNotEmpty() -> "generating"
+                        uiState.engineState.streamingThought.isNotEmpty() -> "thinking"
+                        else -> "prefilling"
+                    }
                     StreamingBubble(
                         text = uiState.engineState.streamingText,
+                        thought = uiState.engineState.streamingThought,
                         modelName = uiState.engineState.loadedModelName ?: activeDisplayModelName,
+                        statusLabel = statusLabel,
                     )
                 }
             }
@@ -558,7 +640,9 @@ private fun MessageBubble(
 @Composable
 private fun StreamingBubble(
     text: String,
+    thought: String,
     modelName: String,
+    statusLabel: String,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -574,13 +658,20 @@ private fun StreamingBubble(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = "$modelName · generating...",
+                    text = "$modelName · $statusLabel...",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.SemiBold,
                 )
+                if (thought.isNotEmpty()) {
+                    Text(
+                        text = "Thinking: ${thought.takeLast(240)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Text(
-                    text = text.ifEmpty { "..." },
+                    text = text.ifEmpty { if (thought.isNotEmpty()) "" else "..." },
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }

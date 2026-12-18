@@ -133,6 +133,8 @@ fun KozoEdgeApp(
                     onDetachChatRef = viewModel::detachChatRef,
                     onGenerateSummary = viewModel::generateLocalSummary,
                     onSaveSummary = viewModel::updateChatSummary,
+                    onToggleThinking = viewModel::setEnableThinking,
+                    onWarmupModel = viewModel::warmupResolvedModel,
                 )
 
                 AppDestination.MODELS -> ModelsScreen(
@@ -164,6 +166,9 @@ fun KozoEdgeApp(
                     onSetAutoUnload = viewModel::setAutoUnloadOnBackground,
                     onSetOutputReserve = viewModel::setOutputReserveTokens,
                     onSetPreferredBackend = viewModel::setPreferredBackend,
+                    onSetEnableThinking = viewModel::setEnableThinking,
+                    onSetCpuThreadCount = viewModel::setCpuThreadCount,
+                    onSetMaxContextOverrideTokens = viewModel::setMaxContextOverrideTokens,
                     onExportBackup = viewModel::exportBackupJson,
                     onClearBackupPreview = viewModel::clearExportedBackupPreview,
                 )

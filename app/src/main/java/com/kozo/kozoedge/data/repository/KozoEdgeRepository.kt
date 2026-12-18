@@ -55,6 +55,9 @@ class KozoEdgeRepository(
     suspend fun setAutoUnloadOnBackground(enabled: Boolean) = settingsStore.setAutoUnloadOnBackground(enabled)
     suspend fun setOutputReserveTokens(tokens: Int) = settingsStore.setOutputReserveTokens(tokens)
     suspend fun setPreferredBackend(backend: PreferredBackend) = settingsStore.setPreferredBackend(backend)
+    suspend fun setEnableThinking(enabled: Boolean) = settingsStore.setEnableThinking(enabled)
+    suspend fun setCpuThreadCount(threads: Int) = settingsStore.setCpuThreadCount(threads)
+    suspend fun setMaxContextOverrideTokens(tokens: Int) = settingsStore.setMaxContextOverrideTokens(tokens)
 
     // --- Initialization ---
 
