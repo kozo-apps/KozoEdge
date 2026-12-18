@@ -1,0 +1,35 @@
+# Gradle & Build outputs
+.gradle/
+build/
+app/build/
+captures/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Local configuration & secrets (NEVER commit)
+local.properties
+secrets.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+google-services.json
+
+# Downloaded / imported LLM model weights (NEVER commit)
+*.litertlm
+*.task
+*.bin
+*.gguf
+*.tflite
+/models/
+
+# IDE & OS metadata
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.log
+.kotlin/
