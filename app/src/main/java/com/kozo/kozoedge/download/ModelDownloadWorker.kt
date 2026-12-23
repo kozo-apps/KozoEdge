@@ -155,15 +155,10 @@ class ModelDownloadWorker(
         var connection: HttpURLConnection? = null
         try {
             val existingBytes = if (partFile.exists()) partFile.length() else 0L
-            connection = (URL(sourceUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 20_000
-                readTimeout = 30_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "KozoEdge-Android/1.0")
-                if (existingBytes > 0L) {
-                    setRequestProperty("Range", "bytes=$existingBytes-")
-                }
-            }
+            connection = openConnectionFollowingRedirects(
+                initialUrl = sourceUrl,
+                existingBytes = existingBytes,
+            )
 
             val responseCode = connection.responseCode
             val resumeAccepted = responseCode == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L
@@ -266,6 +261,44 @@ class ModelDownloadWorker(
         } finally {
             connection?.disconnect()
         }
+    }
+
+    private fun openConnectionFollowingRedirects(
+        initialUrl: String,
+        existingBytes: Long,
+        maxRedirects: Int = 6,
+    ): HttpURLConnection {
+        var currentUrl = initialUrl
+        repeat(maxRedirects + 1) { hop ->
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 20_000
+                readTimeout = 30_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "KozoEdge-Android/1.0")
+                if (existingBytes > 0L) {
+                    setRequestProperty("Range", "bytes=$existingBytes-")
+                }
+            }
+            val code = conn.responseCode
+            val isRedirect = code == HttpURLConnection.HTTP_MOVED_PERM ||
+                code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                code == HttpURLConnection.HTTP_SEE_OTHER ||
+                code == 307 ||
+                code == 308
+            if (!isRedirect) {
+                return conn
+            }
+            val location = conn.getHeaderField("Location")
+            conn.disconnect()
+            if (location.isNullOrBlank()) {
+                throw IOException("HTTP $code redirect missing Location header")
+            }
+            if (hop == maxRedirects) {
+                throw IOException("Too many HTTP redirects while downloading model")
+            }
+            currentUrl = URL(URL(currentUrl), location).toString()
+        }
+        throw IOException("Redirect loop exhausted")
     }
 
     private fun computePercent(downloaded: Long, total: Long): Int {

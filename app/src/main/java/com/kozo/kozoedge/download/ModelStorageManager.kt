@@ -9,6 +9,7 @@ import com.kozo.kozoedge.data.db.ModelEntity
 import com.kozo.kozoedge.data.db.ModelStatus
 import com.kozo.kozoedge.data.repository.KozoEdgeRepository
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -16,6 +17,14 @@ import kotlinx.coroutines.withContext
 data class StorageSpaceInfo(
     val availableBytes: Long,
     val totalBytes: Long,
+)
+
+data class CopiedAttachment(
+    val filePath: String,
+    val displayName: String,
+    val isImage: Boolean,
+    val textExcerpt: String? = null,
+    val sizeBytes: Long = 0L,
 )
 
 class InsufficientStorageException(
@@ -26,9 +35,8 @@ class InsufficientStorageException(
 )
 
 /**
- * Manages app-private storage for `.litertlm` model weights under `filesDir/models/`.
- * Never bundles model weights in the APK; validates disk space before copy/download and
- * reconciles deleted files without touching chat history.
+ * Manages app-private storage for `.litertlm` model weights under `filesDir/models/` and
+ * chat attachments under `filesDir/attachments/`.
  */
 class ModelStorageManager(
     private val context: Context,
@@ -36,11 +44,16 @@ class ModelStorageManager(
 ) {
     companion object {
         const val MODELS_DIR_NAME = "models"
+        const val ATTACHMENTS_DIR_NAME = "attachments"
         const val SAFETY_BUFFER_BYTES = 100L * 1024L * 1024L // 100 MB safety margin
+        const val MAX_TEXT_ATTACHMENT_BYTES = 16 * 1024
     }
 
     val modelsDir: File
         get() = File(context.filesDir, MODELS_DIR_NAME).apply { mkdirs() }
+
+    val attachmentsDir: File
+        get() = File(context.filesDir, ATTACHMENTS_DIR_NAME).apply { mkdirs() }
 
     fun targetFileForModel(modelId: String): File = File(modelsDir, "$modelId.litertlm")
 
@@ -54,16 +67,19 @@ class ModelStorageManager(
         )
     }
 
+    fun totalInstalledModelBytes(): Long {
+        return modelsDir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".litertlm") }
+            ?.sumOf { it.length() }
+            ?: 0L
+    }
+
     fun isNetworkMetered(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return false
         return cm.isActiveNetworkMetered
     }
 
-    /**
-     * Verifies all READY models still exist on disk. Any missing file is marked [ModelStatus.MISSING]
-     * while preserving its display name and source URL so chats remain readable and users can re-download.
-     */
     suspend fun reconcileModelFiles() = withContext(Dispatchers.IO) {
         val allModels = repository.getModels()
         for (model in allModels) {
@@ -76,10 +92,6 @@ class ModelStorageManager(
         }
     }
 
-    /**
-     * Imports a user-selected `.litertlm` file via Storage Access Framework [uri] into app-private
-     * storage after checking available disk space.
-     */
     suspend fun importLocalModel(
         uri: Uri,
         customDisplayName: String? = null,
@@ -128,6 +140,25 @@ class ModelStorageManager(
                 throw e
             }
 
+            val lowerName = fileName.lowercase(Locale.US)
+            val supportsThinking = lowerName.contains("qwen3") ||
+                lowerName.contains("r1") ||
+                lowerName.contains("think") ||
+                lowerName.contains("gemma-4") ||
+                lowerName.contains("gemma4") ||
+                lowerName.contains("lfm3")
+            val supportsVision = lowerName.contains("vl") ||
+                lowerName.contains("vision") ||
+                lowerName.contains("gemma-4") ||
+                lowerName.contains("gemma4") ||
+                lowerName.contains("gemma3n")
+            val minRamGb = when {
+                copiedBytes >= 5_000_000_000L -> 12
+                copiedBytes >= 2_400_000_000L -> 8
+                copiedBytes >= 1_200_000_000L -> 6
+                else -> 4
+            }
+
             val entity = ModelEntity(
                 id = modelId,
                 displayName = resolvedName,
@@ -136,10 +167,12 @@ class ModelStorageManager(
                 sourceUrl = null,
                 status = ModelStatus.READY,
                 maxContextTokens = maxContextTokens,
+                supportsThinking = supportsThinking,
+                supportsVision = supportsVision,
+                minRamGb = minRamGb,
             )
             repository.upsertModel(entity)
 
-            // If no global default is set yet, make the first ready model the global default.
             if (repository.getSettings().defaultModelId == null) {
                 repository.setDefaultModelId(entity.id)
             }
@@ -148,10 +181,65 @@ class ModelStorageManager(
     }
 
     /**
-     * Deletes the local `.litertlm` binary (and any `.part` file) without deleting chat history.
-     * Marks the model record [ModelStatus.MISSING] if it has a `sourceUrl` (for re-download)
-     * or if chats still reference it, preserving the old display name in UI banners.
+     * Copies a user-selected image into app-private storage (`filesDir/attachments/`) or reads a
+     * bounded UTF-8 text excerpt (up to 16 KB) for text/code files.
      */
+    suspend fun copyAttachmentToPrivateStorage(uri: Uri): Result<CopiedAttachment> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (rawName, _) = queryUriMetadata(uri)
+            val mimeType = context.contentResolver.getType(uri).orEmpty().lowercase(Locale.US)
+            val ext = rawName.substringAfterLast('.', "").lowercase(Locale.US)
+            val isImage = mimeType.startsWith("image/") ||
+                ext in setOf("png", "jpg", "jpeg", "webp", "bmp")
+
+            if (isImage) {
+                val safeExt = ext.ifBlank { "jpg" }
+                val targetFile = File(attachmentsDir, "img_${UUID.randomUUID().toString().take(8)}.$safeExt")
+                var total = 0L
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    targetFile.outputStream().buffered(32 * 1024).use { output ->
+                        val buffer = ByteArray(32 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            total += read
+                        }
+                        output.flush()
+                    }
+                } ?: throw IllegalStateException("Unable to read selected image.")
+                CopiedAttachment(
+                    filePath = targetFile.absolutePath,
+                    displayName = rawName,
+                    isImage = true,
+                    textExcerpt = null,
+                    sizeBytes = total,
+                )
+            } else {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer = ByteArray(MAX_TEXT_ATTACHMENT_BYTES)
+                    var offset = 0
+                    while (offset < buffer.size) {
+                        val read = input.read(buffer, offset, buffer.size - offset)
+                        if (read <= 0) break
+                        offset += read
+                    }
+                    buffer.copyOf(offset)
+                } ?: throw IllegalStateException("Unable to read selected file.")
+
+                val targetFile = File(attachmentsDir, "doc_${UUID.randomUUID().toString().take(8)}_${rawName.take(40)}")
+                targetFile.writeBytes(bytes)
+                CopiedAttachment(
+                    filePath = targetFile.absolutePath,
+                    displayName = rawName,
+                    isImage = false,
+                    textExcerpt = bytes.toString(Charsets.UTF_8),
+                    sizeBytes = bytes.size.toLong(),
+                )
+            }
+        }
+    }
+
     suspend fun deleteModelFile(modelId: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val model = repository.getModelById(modelId) ?: return@runCatching
@@ -168,7 +256,7 @@ class ModelStorageManager(
     }
 
     private fun queryUriMetadata(uri: Uri): Pair<String, Long> {
-        var name = "model.litertlm"
+        var name = "attachment"
         var size = -1L
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {

@@ -1,6 +1,7 @@
 package com.kozo.kozoedge.inference
 
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
@@ -15,9 +16,15 @@ import com.kozo.kozoedge.domain.PromptTurn
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.mapNotNull
 
+data class LlmSamplerConfig(
+    val temperature: Double = 0.7,
+    val topK: Int = 40,
+    val topP: Double = 0.95,
+)
+
 /**
  * Configuration passed to [LlmEngineFactory] when creating and initializing a model engine.
- * [backend] is always a concrete backend (`GPU` or `CPU`); `AUTO` resolution happens in [InferenceManager].
+ * [backend] is always a concrete backend (`CPU`, `GPU`, or `NPU`); `AUTO` resolution happens in [InferenceManager].
  */
 data class LlmEngineSpec(
     val modelId: String,
@@ -26,11 +33,13 @@ data class LlmEngineSpec(
     val maxNumTokens: Int,
     val backend: PreferredBackend,
     val cpuThreadCount: Int = 4,
+    val nativeLibraryDir: String? = null,
+    val supportsVision: Boolean = false,
 )
 
 /**
  * Configuration passed to [LlmEngineHandle.createConversation] when starting or rebuilding
- * a conversation with system instructions and Room-backed history turns.
+ * a conversation with system instructions, sampling parameters, and Room-backed history turns.
  */
 data class LlmConversationSpec(
     val systemInstruction: String,
@@ -38,6 +47,7 @@ data class LlmConversationSpec(
     val maxOutputTokens: Int? = null,
     val enableThinking: Boolean = false,
     val thinkingTokenBudget: Int = 256,
+    val samplerConfig: LlmSamplerConfig = LlmSamplerConfig(),
 )
 
 /**
@@ -52,7 +62,8 @@ data class LlmStreamChunk(
 interface LlmConversationHandle : AutoCloseable {
     fun sendMessageStream(
         userText: String,
-        enableThinking: Boolean = false,
+        imagePaths: List<String> = emptyList(),
+        extraContext: Map<String, Any> = emptyMap(),
         thinkingTokenBudget: Int = 256,
     ): Flow<LlmStreamChunk>
 
@@ -84,14 +95,27 @@ private class LiteRtLmEngineHandle(
 
     override fun initialize() {
         val litertBackend = when (spec.backend) {
+            PreferredBackend.NPU -> Backend.NPU(
+                nativeLibraryDir = spec.nativeLibraryDir.orEmpty(),
+            )
             PreferredBackend.GPU -> Backend.GPU()
             PreferredBackend.CPU, PreferredBackend.AUTO -> Backend.CPU(
                 threadCount = spec.cpuThreadCount.takeIf { it > 0 },
             )
         }
+        val visionBackend = if (spec.supportsVision) {
+            when (spec.backend) {
+                PreferredBackend.GPU -> Backend.GPU()
+                PreferredBackend.NPU -> Backend.NPU(nativeLibraryDir = spec.nativeLibraryDir.orEmpty())
+                PreferredBackend.CPU, PreferredBackend.AUTO -> Backend.CPU()
+            }
+        } else {
+            null
+        }
         val config = EngineConfig(
             modelPath = spec.modelPath,
             backend = litertBackend,
+            visionBackend = visionBackend,
             maxNumTokens = spec.maxNumTokens,
             cacheDir = spec.cacheDir,
         )
@@ -118,9 +142,9 @@ private class LiteRtLmEngineHandle(
             systemInstruction = Contents.of(config.systemInstruction),
             initialMessages = initialMessages,
             samplerConfig = SamplerConfig(
-                topK = 40,
-                topP = 0.95,
-                temperature = 0.7,
+                topK = config.samplerConfig.topK,
+                topP = config.samplerConfig.topP,
+                temperature = config.samplerConfig.temperature,
             ),
             extraContext = mapOf("enable_thinking" to config.enableThinking),
             maxOutputToken = config.maxOutputTokens,
@@ -148,16 +172,24 @@ private class LiteRtLmConversationHandle(
 
     override fun sendMessageStream(
         userText: String,
-        enableThinking: Boolean,
+        imagePaths: List<String>,
+        extraContext: Map<String, Any>,
         thinkingTokenBudget: Int,
     ): Flow<LlmStreamChunk> {
+        val enableThinking = (extraContext["enable_thinking"] as? Boolean) ?: false
         val thinkingCfg = ThinkingConfig(
             enableThinking = enableThinking,
             thinkingTokenBudget = if (enableThinking) thinkingTokenBudget else 0,
         )
+        val contentItems = buildList<Content> {
+            imagePaths.filter { it.isNotBlank() }.forEach { path ->
+                add(Content.ImageFile(path))
+            }
+            add(Content.Text(userText))
+        }
         return conversation.sendMessageStream(
-            text = userText,
-            extraContext = mapOf("enable_thinking" to enableThinking),
+            contents = Contents.of(contentItems),
+            extraContext = extraContext,
             thinkingConfig = thinkingCfg,
         ).mapNotNull { message ->
             // LiteRT-LM's final end-of-turn chunk has empty content/channels and non-null finishReason.

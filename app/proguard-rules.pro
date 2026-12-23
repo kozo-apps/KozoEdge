@@ -35,6 +35,7 @@
 -keep @androidx.room.Entity class * { *; }
 -keep @androidx.room.Dao interface * { *; }
 -keep class com.kozo.kozoedge.data.db.** { *; }
+-keep class androidx.sqlite.driver.bundled.** { *; }
 
 # ------------------------------------------------------------------------------
 # WorkManager Workers

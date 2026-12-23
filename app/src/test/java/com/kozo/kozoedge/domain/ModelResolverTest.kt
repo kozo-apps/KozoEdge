@@ -1,10 +1,10 @@
 package com.kozo.kozoedge.domain
 
 import com.kozo.kozoedge.data.db.ChatEntity
+import com.kozo.kozoedge.data.db.ChatMode
 import com.kozo.kozoedge.data.db.ModelEntity
 import com.kozo.kozoedge.data.db.ModelStatus
 import com.kozo.kozoedge.data.db.PresetEntity
-import com.kozo.kozoedge.data.db.PresetType
 import com.kozo.kozoedge.data.settings.AppSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -48,6 +48,7 @@ class ModelResolverTest {
 
     private fun chatWith(modelId: String?) = ChatEntity(
         id = "chat_1",
+        mode = ChatMode.CHAT,
         title = "Test Chat",
         modelId = modelId,
         systemPrompt = "Prompt",
@@ -58,7 +59,7 @@ class ModelResolverTest {
     private fun presetWith(defaultModelId: String?) = PresetEntity(
         id = "preset_1",
         name = "Default",
-        type = PresetType.DEFAULT,
+        mode = ChatMode.CHAT,
         systemPrompt = "Prompt",
         defaultModelId = defaultModelId,
     )
