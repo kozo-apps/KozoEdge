@@ -2,35 +2,32 @@ package com.kozo.kozoedge.ui.presets
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,110 +38,107 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.kozo.kozoedge.data.db.ChatMode
 import com.kozo.kozoedge.data.db.ModelEntity
 import com.kozo.kozoedge.data.db.PresetEntity
-import com.kozo.kozoedge.data.db.PresetType
 import com.kozo.kozoedge.domain.TokenEstimator
-import com.kozo.kozoedge.ui.KozoEdgeUiState
 
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * Inline CRUD list for `Chat` default pre-instructions and `K.AI` roleplay presets,
+ * embedded inside Settings and reusable across dialogs.
+ */
 @Composable
-fun PresetsScreen(
-    modifier: Modifier = Modifier,
-    uiState: KozoEdgeUiState,
-    onOpenDrawer: () -> Unit,
-    onSavePreset: (id: String?, name: String, type: PresetType, prompt: String, defaultModelId: String?) -> Unit,
+fun PresetsManagerSection(
+    presets: List<PresetEntity>,
+    models: List<ModelEntity>,
+    modelsById: Map<String, ModelEntity>,
+    onSavePreset: (id: String?, name: String, mode: ChatMode, prompt: String, defaultModelId: String?) -> Unit,
     onDeletePreset: (id: String) -> Unit,
 ) {
     var editingPreset by remember { mutableStateOf<PresetEntity?>(null) }
-    var showCreateDialog by remember { mutableStateOf(false) }
+    var createMode by remember { mutableStateOf<ChatMode?>(null) }
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(onClick = onOpenDrawer) {
-                        Icon(Icons.Default.Menu, contentDescription = "Open drawer")
-                    }
-                },
-                title = { Text("Pre-Instruction Presets") },
-            )
-        },
-        floatingActionButton = {
-            FloatingActionButton(onClick = { showCreateDialog = true }) {
-                Icon(Icons.Default.Add, contentDescription = "Add preset")
-            }
-        },
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            item {
-                Text(
-                    text = "Presets are snapshotted into each new chat at creation time. Editing or deleting a preset never alters existing chats.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            text = "Manage Chat default pre-instructions and K.AI roleplay presets. Snapshots copied at chat creation are never altered by later edits.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
 
-            items(uiState.presets, key = { it.id }) { preset ->
-                val pinnedModel = preset.defaultModelId?.let { uiState.modelsById[it] }
-                val tokenCount = TokenEstimator.estimateTextTokens(preset.systemPrompt)
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = preset.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = "${preset.type.name} · ~$tokenCount tokens" +
-                                        if (pinnedModel != null) " · Model: ${pinnedModel.displayName}" else " · Global default model",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { createMode = ChatMode.CHAT },
+                shape = CircleShape,
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Chat Preset")
+            }
+            OutlinedButton(
+                onClick = { createMode = ChatMode.K_AI },
+                shape = CircleShape,
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("K.AI Roleplay")
+            }
+        }
+
+        presets.forEachIndexed { idx, preset ->
+            val pinnedModel = preset.defaultModelId?.let { modelsById[it] }
+            val tokenCount = TokenEstimator.estimateTextTokens(preset.systemPrompt)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = preset.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = buildString {
+                            append(if (preset.mode == ChatMode.K_AI) "K.AI" else "Chat")
+                            append(" · ~$tokenCount tok")
+                            if (pinnedModel != null) {
+                                append(" · ${pinnedModel.displayName}")
+                            } else {
+                                append(" · Global default")
                             }
-                            IconButton(onClick = { editingPreset = preset }) {
-                                Icon(Icons.Default.Edit, contentDescription = "Edit preset")
-                            }
-                            IconButton(onClick = { onDeletePreset(preset.id) }) {
-                                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete preset")
-                            }
-                        }
-                        Text(
-                            text = preset.systemPrompt,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 4,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
+                IconButton(onClick = { editingPreset = preset }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Rounded.Edit, contentDescription = "Edit preset", modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = { onDeletePreset(preset.id) }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete preset", modifier = Modifier.size(18.dp))
+                }
+            }
+            if (idx < presets.lastIndex) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
             }
         }
     }
 
-    if (showCreateDialog) {
+    createMode?.let { mode ->
         PresetEditorDialog(
             initial = null,
-            models = uiState.models,
-            onDismiss = { showCreateDialog = false },
-            onSave = { name, type, prompt, modelId ->
-                onSavePreset(null, name, type, prompt, modelId)
-                showCreateDialog = false
+            defaultMode = mode,
+            models = models,
+            onDismiss = { createMode = null },
+            onSave = { name, chosenMode, prompt, modelId ->
+                onSavePreset(null, name, chosenMode, prompt, modelId)
+                createMode = null
             },
         )
     }
@@ -152,10 +146,11 @@ fun PresetsScreen(
     editingPreset?.let { preset ->
         PresetEditorDialog(
             initial = preset,
-            models = uiState.models,
+            defaultMode = preset.mode,
+            models = models,
             onDismiss = { editingPreset = null },
-            onSave = { name, type, prompt, modelId ->
-                onSavePreset(preset.id, name, type, prompt, modelId)
+            onSave = { name, chosenMode, prompt, modelId ->
+                onSavePreset(preset.id, name, chosenMode, prompt, modelId)
                 editingPreset = null
             },
         )
@@ -163,38 +158,47 @@ fun PresetsScreen(
 }
 
 @Composable
-private fun PresetEditorDialog(
+fun PresetEditorDialog(
     initial: PresetEntity?,
+    defaultMode: ChatMode = ChatMode.CHAT,
     models: List<ModelEntity>,
     onDismiss: () -> Unit,
-    onSave: (name: String, type: PresetType, prompt: String, defaultModelId: String?) -> Unit,
+    onSave: (name: String, mode: ChatMode, prompt: String, defaultModelId: String?) -> Unit,
 ) {
     var name by remember { mutableStateOf(initial?.name.orEmpty()) }
-    var type by remember { mutableStateOf(initial?.type ?: PresetType.DEFAULT) }
+    var mode by remember { mutableStateOf(initial?.mode ?: defaultMode) }
     var systemPrompt by remember { mutableStateOf(initial?.systemPrompt.orEmpty()) }
     var defaultModelId by remember { mutableStateOf(initial?.defaultModelId) }
     val tokenCount = TokenEstimator.estimateTextTokens(systemPrompt)
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(24.dp),
         title = { Text(if (initial == null) "New Preset" else "Edit Preset") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text("Preset Name") },
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PresetType.entries.forEach { candidate ->
-                        FilterChip(
-                            selected = type == candidate,
-                            onClick = { type = candidate },
-                            label = { Text(candidate.name) },
-                        )
-                    }
+                    FilterChip(
+                        selected = mode == ChatMode.CHAT,
+                        onClick = { mode = ChatMode.CHAT },
+                        label = { Text("Chat") },
+                    )
+                    FilterChip(
+                        selected = mode == ChatMode.K_AI,
+                        onClick = { mode = ChatMode.K_AI },
+                        label = { Text("K.AI") },
+                    )
                 }
                 OutlinedTextField(
                     value = systemPrompt,
@@ -202,10 +206,11 @@ private fun PresetEditorDialog(
                     label = { Text("System Pre-Instruction (~$tokenCount tok)") },
                     minLines = 4,
                     maxLines = 8,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
-                    text = "Optional Pinned Default Model",
+                    text = "Optional Pinned Model",
                     style = MaterialTheme.typography.labelMedium,
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -230,16 +235,15 @@ private fun PresetEditorDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(name, type, systemPrompt, defaultModelId) },
+                shape = CircleShape,
+                onClick = { onSave(name, mode, systemPrompt, defaultModelId) },
                 enabled = name.isNotBlank() && systemPrompt.isNotBlank(),
             ) {
                 Text("Save")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
+            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }

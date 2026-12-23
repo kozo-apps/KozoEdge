@@ -38,11 +38,17 @@ interface ModelDao {
 
 @Dao
 interface PresetDao {
-    @Query("SELECT * FROM presets ORDER BY type ASC, name ASC")
+    @Query("SELECT * FROM presets ORDER BY mode ASC, name ASC")
     fun observeAll(): Flow<List<PresetEntity>>
 
-    @Query("SELECT * FROM presets ORDER BY type ASC, name ASC")
+    @Query("SELECT * FROM presets WHERE mode = :mode ORDER BY name ASC")
+    fun observeByMode(mode: ChatMode): Flow<List<PresetEntity>>
+
+    @Query("SELECT * FROM presets ORDER BY mode ASC, name ASC")
     suspend fun getAll(): List<PresetEntity>
+
+    @Query("SELECT * FROM presets WHERE mode = :mode ORDER BY name ASC")
+    suspend fun getByMode(mode: ChatMode): List<PresetEntity>
 
     @Query("SELECT * FROM presets WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): PresetEntity?
@@ -65,6 +71,9 @@ interface ChatDao {
     @Query("SELECT * FROM chats ORDER BY updated_at DESC")
     fun observeAll(): Flow<List<ChatEntity>>
 
+    @Query("SELECT * FROM chats WHERE mode = :mode ORDER BY updated_at DESC")
+    fun observeByMode(mode: ChatMode): Flow<List<ChatEntity>>
+
     @Query(
         """
         SELECT * FROM chats
@@ -75,8 +84,22 @@ interface ChatDao {
     )
     fun searchChats(query: String): Flow<List<ChatEntity>>
 
+    @Query(
+        """
+        SELECT * FROM chats
+        WHERE mode = :mode
+          AND (title LIKE '%' || :query || '%'
+               OR COALESCE(summary, '') LIKE '%' || :query || '%')
+        ORDER BY updated_at DESC
+        """,
+    )
+    fun searchChatsByMode(mode: ChatMode, query: String): Flow<List<ChatEntity>>
+
     @Query("SELECT * FROM chats ORDER BY updated_at DESC")
     suspend fun getAll(): List<ChatEntity>
+
+    @Query("SELECT * FROM chats WHERE mode = :mode ORDER BY updated_at DESC")
+    suspend fun getByMode(mode: ChatMode): List<ChatEntity>
 
     @Query("SELECT * FROM chats WHERE id = :chatId LIMIT 1")
     suspend fun getById(chatId: String): ChatEntity?

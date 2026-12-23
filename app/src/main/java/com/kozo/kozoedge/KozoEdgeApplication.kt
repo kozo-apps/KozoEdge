@@ -29,6 +29,7 @@ class AppContainer(context: Context) {
     val storageManager: ModelStorageManager = ModelStorageManager(appContext, repository)
     val inferenceManager: InferenceManager = InferenceManager(
         cacheDirPath = appContext.cacheDir.absolutePath,
+        nativeLibraryDir = appContext.applicationInfo.nativeLibraryDir,
         engineFactory = LiteRtLmEngineFactory(),
     )
 }

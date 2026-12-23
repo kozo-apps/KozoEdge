@@ -16,9 +16,9 @@ enum class ModelStatus {
 }
 
 @Serializable
-enum class PresetType {
-    DEFAULT,
-    ROLEPLAY,
+enum class ChatMode {
+    CHAT,
+    K_AI,
 }
 
 @Serializable
@@ -52,6 +52,12 @@ data class ModelEntity(
     val status: ModelStatus,
     @ColumnInfo(name = "max_context_tokens")
     val maxContextTokens: Int = DEFAULT_MAX_CONTEXT_TOKENS,
+    @ColumnInfo(name = "supports_thinking", defaultValue = "0")
+    val supportsThinking: Boolean = false,
+    @ColumnInfo(name = "supports_vision", defaultValue = "0")
+    val supportsVision: Boolean = false,
+    @ColumnInfo(name = "min_ram_gb", defaultValue = "4")
+    val minRamGb: Int = 4,
 ) {
     companion object {
         const val DEFAULT_MAX_CONTEXT_TOKENS = 4096
@@ -66,8 +72,8 @@ data class PresetEntity(
     val id: String,
     @ColumnInfo(name = "name")
     val name: String,
-    @ColumnInfo(name = "type")
-    val type: PresetType,
+    @ColumnInfo(name = "mode", defaultValue = "'CHAT'")
+    val mode: ChatMode = ChatMode.CHAT,
     @ColumnInfo(name = "system_prompt")
     val systemPrompt: String,
     // Nullable soft reference to models.id — never a strict FK so deleting a model never deletes presets.
@@ -81,12 +87,15 @@ data class PresetEntity(
     indices = [
         Index(value = ["updated_at"]),
         Index(value = ["model_id"]),
+        Index(value = ["mode", "updated_at"]),
     ],
 )
 data class ChatEntity(
     @PrimaryKey
     @ColumnInfo(name = "id")
     val id: String,
+    @ColumnInfo(name = "mode", defaultValue = "'CHAT'")
+    val mode: ChatMode = ChatMode.CHAT,
     @ColumnInfo(name = "title")
     val title: String,
     // Nullable soft reference to models.id — never a cascading FK so chats stay readable if a model is removed.
@@ -126,9 +135,17 @@ data class MessageEntity(
     val role: MessageRole,
     @ColumnInfo(name = "content")
     val content: String,
+    @ColumnInfo(name = "thought_content")
+    val thoughtContent: String? = null,
     // Nullable soft reference tracking which model authored an assistant reply.
     @ColumnInfo(name = "model_id")
     val modelId: String?,
+    @ColumnInfo(name = "ttft_ms")
+    val ttftMs: Long? = null,
+    @ColumnInfo(name = "tokens_per_sec")
+    val tokensPerSec: Double? = null,
+    @ColumnInfo(name = "attachment_path")
+    val attachmentPath: String? = null,
     @ColumnInfo(name = "token_count")
     val tokenCount: Int,
     @ColumnInfo(name = "created_at")
@@ -175,10 +192,10 @@ class KozoEdgeConverters {
     fun toModelStatus(value: String): ModelStatus = ModelStatus.valueOf(value)
 
     @TypeConverter
-    fun fromPresetType(type: PresetType): String = type.name
+    fun fromChatMode(mode: ChatMode): String = mode.name
 
     @TypeConverter
-    fun toPresetType(value: String): PresetType = PresetType.valueOf(value)
+    fun toChatMode(value: String): ChatMode = ChatMode.valueOf(value)
 
     @TypeConverter
     fun fromMessageRole(role: MessageRole): String = role.name

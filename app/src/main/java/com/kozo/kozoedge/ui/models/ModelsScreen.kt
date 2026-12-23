@@ -3,44 +3,56 @@ package com.kozo.kozoedge.ui.models
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.FileOpen
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.StarOutline
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -51,24 +63,43 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.kozo.kozoedge.data.db.ModelEntity
 import com.kozo.kozoedge.data.db.ModelStatus
+import com.kozo.kozoedge.domain.CuratedModelCatalogItem
+import com.kozo.kozoedge.domain.HardwareRamAdvisor
+import com.kozo.kozoedge.domain.RamTier
+import com.kozo.kozoedge.domain.RankedCatalogModel
+import com.kozo.kozoedge.download.DownloadProgressSnapshot
 import com.kozo.kozoedge.ui.KozoEdgeUiState
-import com.kozo.kozoedge.ui.KozoEdgeViewModel
+import com.kozo.kozoedge.ui.components.BadgeRow
+import com.kozo.kozoedge.ui.components.CapabilityBadge
+import com.kozo.kozoedge.ui.components.FloatingPillSurface
+import com.kozo.kozoedge.ui.components.HardwareFitBadge
+import com.kozo.kozoedge.ui.components.SlidingPillSegmentedControl
 
-private data class PendingDownloadRequest(
-    val displayName: String,
-    val url: String,
-    val maxContextTokens: Int,
-    val existingModelId: String? = null,
-)
+private sealed interface PendingDownloadAction {
+    data class Catalog(val item: CuratedModelCatalogItem) : PendingDownloadAction
+    data class CustomUrl(
+        val displayName: String,
+        val url: String,
+        val maxContextTokens: Int,
+        val existingModelId: String? = null,
+    ) : PendingDownloadAction
 
-@OptIn(ExperimentalMaterial3Api::class)
+    val title: String
+        get() = when (this) {
+            is Catalog -> item.displayName
+            is CustomUrl -> displayName
+        }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ModelsScreen(
     modifier: Modifier = Modifier,
     uiState: KozoEdgeUiState,
-    onOpenDrawer: () -> Unit,
+    onBack: () -> Unit,
     isNetworkMetered: () -> Boolean,
     onImportLocalModel: (uri: Uri, customName: String?, maxContextTokens: Int) -> Unit,
+    onStartCatalogDownload: (item: CuratedModelCatalogItem, allowMetered: Boolean) -> Unit,
     onStartUrlDownload: (
         displayName: String,
         url: String,
@@ -80,9 +111,11 @@ fun ModelsScreen(
     onSetGlobalDefault: (modelId: String?) -> Unit,
     onDeleteModelFile: (modelId: String) -> Unit,
     onUnloadModel: () -> Unit,
+    onSetRamOverrideGb: (Int?) -> Unit,
 ) {
-    var showDownloadDialog by remember { mutableStateOf(false) }
-    var pendingMeteredConfirmation by remember { mutableStateOf<PendingDownloadRequest?>(null) }
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Browse (default), 1 = Installed
+    var showCustomUrlDialog by remember { mutableStateOf(false) }
+    var pendingMeteredAction by remember { mutableStateOf<PendingDownloadAction?>(null) }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -92,241 +125,316 @@ fun ModelsScreen(
         }
     }
 
-    fun requestDownload(req: PendingDownloadRequest) {
+    fun triggerDownload(action: PendingDownloadAction) {
         if (isNetworkMetered()) {
-            pendingMeteredConfirmation = req
+            pendingMeteredAction = action
         } else {
-            onStartUrlDownload(
-                req.displayName,
-                req.url,
-                req.maxContextTokens,
-                false,
-                req.existingModelId,
-            )
+            when (action) {
+                is PendingDownloadAction.Catalog -> onStartCatalogDownload(action.item, false)
+                is PendingDownloadAction.CustomUrl -> onStartUrlDownload(
+                    action.displayName,
+                    action.url,
+                    action.maxContextTokens,
+                    false,
+                    action.existingModelId,
+                )
+            }
         }
     }
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(onClick = onOpenDrawer) {
-                        Icon(Icons.Default.Menu, contentDescription = "Open drawer")
-                    }
-                },
-                title = { Text("Models (.litertlm)") },
-            )
-        },
-    ) { innerPadding ->
-        LazyColumn(
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        // Top floating bar: pill Back button on left; pill Import button on right
+        Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(12.dp),
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            FloatingPillSurface(
+                shape = CircleShape,
+                modifier = Modifier.height(44.dp),
+            ) {
+                TextButton(
+                    onClick = onBack,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Back",
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Back")
+                }
+            }
+
+            Text(
+                text = "Models",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+
+            FloatingPillSurface(
+                shape = CircleShape,
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                border = null,
+                modifier = Modifier.height(44.dp),
+            ) {
+                TextButton(
+                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FileOpen,
+                        contentDescription = "Import local .litertlm",
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Import",
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
+        }
+
+        // 2-tab sliding pill segmented control: Browse (default) | Installed
+        SlidingPillSegmentedControl(
+            leftLabel = "Browse",
+            rightLabel = "Installed",
+            selectedIndex = selectedTab,
+            onSelect = { selectedTab = it },
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Active RAM / Engine status card
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (uiState.engineState.isLoaded) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceVariant
-                        },
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+            if (selectedTab == 0) {
+                // Device RAM card at the top of Browse
+                item(key = "device_ram_card") {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (uiState.engineState.isLoaded) {
-                                    "Loaded in RAM: ${uiState.engineState.loadedModelName}"
-                                } else {
-                                    "Engine Unloaded (0 MB LLM RAM)"
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            val freeGb = uiState.storageInfo.availableBytes / (1024.0 * 1024.0 * 1024.0)
-                            Text(
-                                text = String.format(
-                                    "Single-engine RAM guard active · %.2f GB free storage",
-                                    freeGb,
-                                ),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (uiState.engineState.isLoaded) {
-                            OutlinedButton(onClick = onUnloadModel) {
-                                Text("Unload")
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Import & Download actions
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = { filePicker.launch(arrayOf("*/*")) },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Default.FileOpen, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Import File")
-                    }
-                    OutlinedButton(
-                        onClick = { showDownloadDialog = true },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Default.CloudDownload, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Download URL")
-                    }
-                }
-            }
-
-            if (uiState.models.isEmpty()) {
-                item {
-                    Card(modifier = Modifier.fillMaxWidth()) {
                         Column(
                             modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = "No local .litertlm models installed",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = "Model weights are never bundled in the APK. Import a local .litertlm file from storage or download one with HTTP Range resume support.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            } else {
-                items(uiState.models, key = { it.id }) { model ->
-                    val isGlobalDefault = uiState.settings.defaultModelId == model.id
-                    val isLoaded = uiState.engineState.loadedModelId == model.id &&
-                        uiState.engineState.isLoaded
-                    val dlProgress = uiState.downloadProgress[model.id]
-
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Memory,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = model.displayName,
-                                        style = MaterialTheme.typography.titleMedium,
+                                        text = "Device RAM · ${uiState.effectiveRamTier.label}",
+                                        style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
                                     )
-                                    val sizeMb = model.sizeBytes / (1024 * 1024)
+                                    val detectedLabel = HardwareRamAdvisor.formatDetectedRamGb(uiState.detectedRamBytes)
+                                    val freeLabel = HardwareRamAdvisor.formatBytes(uiState.storageInfo.availableBytes)
+                                    val modeLabel = if (uiState.settings.ramOverrideGb == null) "Auto" else "Manual"
                                     Text(
-                                        text = buildString {
-                                            append(model.status.name)
-                                            if (sizeMb > 0) append(" · $sizeMb MB")
-                                            append(" · ${model.maxContextTokens} ctx")
-                                            if (isLoaded) append(" · LOADED")
-                                            if (isGlobalDefault) append(" · DEFAULT")
-                                        },
+                                        text = "Detected $detectedLabel ($modeLabel) · $freeLabel free storage",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = when (model.status) {
-                                            ModelStatus.READY -> MaterialTheme.colorScheme.primary
-                                            ModelStatus.DOWNLOADING -> MaterialTheme.colorScheme.secondary
-                                            ModelStatus.MISSING -> MaterialTheme.colorScheme.error
-                                        },
-                                    )
-                                }
-
-                                if (model.status == ModelStatus.READY) {
-                                    IconButton(
-                                        onClick = {
-                                            onSetGlobalDefault(if (isGlobalDefault) null else model.id)
-                                        },
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isGlobalDefault) {
-                                                Icons.Default.Star
-                                            } else {
-                                                Icons.Default.StarOutline
-                                            },
-                                            contentDescription = "Set global default",
-                                        )
-                                    }
-                                }
-
-                                IconButton(onClick = { onDeleteModelFile(model.id) }) {
-                                    Icon(
-                                        imageVector = Icons.Default.DeleteOutline,
-                                        contentDescription = "Delete model file",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                             }
-
-                            if (model.status == ModelStatus.DOWNLOADING) {
-                                val pct = dlProgress?.percent ?: 0
-                                LinearProgressIndicator(
-                                    progress = { pct / 100f },
-                                    modifier = Modifier.fillMaxWidth(),
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilterChip(
+                                    selected = uiState.settings.ramOverrideGb == null,
+                                    onClick = { onSetRamOverrideGb(null) },
+                                    label = { Text("Auto") },
                                 )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    val dlMb = (dlProgress?.bytesDownloaded ?: 0L) / (1024 * 1024)
-                                    val totalMb = (dlProgress?.totalBytes ?: -1L) / (1024 * 1024)
-                                    Text(
-                                        text = if (totalMb > 0) {
-                                            "$dlMb MB / $totalMb MB ($pct%)"
-                                        } else {
-                                            "$dlMb MB downloaded"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
+                                RamTier.entries.forEach { tier ->
+                                    FilterChip(
+                                        selected = uiState.settings.ramOverrideGb == tier.gb,
+                                        onClick = { onSetRamOverrideGb(tier.gb) },
+                                        label = { Text(tier.label) },
                                     )
-                                    TextButton(onClick = { onCancelDownload(model.id) }) {
-                                        Text("Pause / Cancel")
-                                    }
                                 }
                             }
+                        }
+                    }
+                }
 
-                            if (model.status == ModelStatus.MISSING && !model.sourceUrl.isNullOrBlank()) {
-                                OutlinedButton(
-                                    onClick = {
-                                        requestDownload(
-                                            PendingDownloadRequest(
-                                                displayName = model.displayName,
-                                                url = model.sourceUrl,
-                                                maxContextTokens = model.maxContextTokens,
-                                                existingModelId = model.id,
-                                            ),
-                                        )
+                // Rounded card container with horizontal dividers listing catalog models
+                item(key = "catalog_card") {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            uiState.rankedCatalog.forEachIndexed { idx, ranked ->
+                                val dbModel = uiState.modelsById[ranked.item.id]
+                                val progress = uiState.downloadProgress[ranked.item.id]
+                                CatalogModelRow(
+                                    ranked = ranked,
+                                    existingModel = dbModel,
+                                    progress = progress,
+                                    onDownload = {
+                                        triggerDownload(PendingDownloadAction.Catalog(ranked.item))
                                     },
-                                ) {
-                                    Icon(Icons.Default.Refresh, contentDescription = null)
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Resume / Re-download")
+                                    onCancel = { onCancelDownload(ranked.item.id) },
+                                )
+                                if (idx < uiState.rankedCatalog.lastIndex) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Subtle custom URL pill action
+                item(key = "custom_url_action") {
+                    OutlinedButton(
+                        onClick = { showCustomUrlDialog = true },
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Link,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Download from custom .litertlm URL")
+                    }
+                }
+            } else {
+                // Installed tab: engine RAM + storage summary card
+                item(key = "installed_summary") {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = if (uiState.engineState.isLoaded) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainer
+                        },
+                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (uiState.engineState.isLoaded) {
+                                        "Loaded: ${uiState.engineState.loadedModelName}"
+                                    } else {
+                                        "Engine Unloaded (0 MB LLM RAM)"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "Models on disk: ${HardwareRamAdvisor.formatBytes(uiState.installedModelBytes)} · " +
+                                        "${HardwareRamAdvisor.formatBytes(uiState.storageInfo.availableBytes)} free",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (uiState.engineState.isLoaded) {
+                                OutlinedButton(onClick = onUnloadModel, shape = CircleShape) {
+                                    Text("Unload")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (uiState.models.isEmpty()) {
+                    item(key = "empty_installed") {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(20.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "No models installed yet",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "Switch to Browse to download a verified .litertlm model, or tap Import to copy one from local storage.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    item(key = "installed_list_card") {
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                uiState.models.forEachIndexed { idx, model ->
+                                    InstalledModelRow(
+                                        model = model,
+                                        isLoaded = uiState.engineState.loadedModelId == model.id &&
+                                            uiState.engineState.isLoaded,
+                                        isGlobalDefault = uiState.settings.defaultModelId == model.id,
+                                        progress = uiState.downloadProgress[model.id],
+                                        onSetGlobalDefault = {
+                                            onSetGlobalDefault(if (uiState.settings.defaultModelId == model.id) null else model.id)
+                                        },
+                                        onResume = {
+                                            model.sourceUrl?.let { url ->
+                                                triggerDownload(
+                                                    PendingDownloadAction.CustomUrl(
+                                                        displayName = model.displayName,
+                                                        url = url,
+                                                        maxContextTokens = model.maxContextTokens,
+                                                        existingModelId = model.id,
+                                                    ),
+                                                )
+                                            }
+                                        },
+                                        onCancel = { onCancelDownload(model.id) },
+                                        onUninstall = { onDeleteModelFile(model.id) },
+                                    )
+                                    if (idx < uiState.models.lastIndex) {
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -336,54 +444,60 @@ fun ModelsScreen(
         }
     }
 
-    if (showDownloadDialog) {
-        DownloadModelDialog(
-            onDismiss = { showDownloadDialog = false },
-            onStart = { req ->
-                showDownloadDialog = false
-                requestDownload(req)
+    if (showCustomUrlDialog) {
+        CustomUrlDownloadDialog(
+            onDismiss = { showCustomUrlDialog = false },
+            onStart = { action ->
+                showCustomUrlDialog = false
+                triggerDownload(action)
             },
         )
     }
 
-    pendingMeteredConfirmation?.let { req ->
+    pendingMeteredAction?.let { action ->
         AlertDialog(
-            onDismissRequest = { pendingMeteredConfirmation = null },
-            title = { Text("Metered Connection Warning") },
+            onDismissRequest = { pendingMeteredAction = null },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Metered Network Warning") },
             text = {
                 Text(
-                    "You are currently on a metered network (mobile data or metered Wi-Fi). " +
-                        "Downloading \"${req.displayName}\" may consume hundreds of MB to several GB of data. Continue?",
+                    "You are on a metered connection. Downloading \"${action.title}\" may use significant mobile data. Continue?",
                 )
             },
             confirmButton = {
                 Button(
+                    shape = CircleShape,
                     onClick = {
-                        onStartUrlDownload(
-                            req.displayName,
-                            req.url,
-                            req.maxContextTokens,
-                            true,
-                            req.existingModelId,
-                        )
-                        pendingMeteredConfirmation = null
+                        when (action) {
+                            is PendingDownloadAction.Catalog -> onStartCatalogDownload(action.item, true)
+                            is PendingDownloadAction.CustomUrl -> onStartUrlDownload(
+                                action.displayName,
+                                action.url,
+                                action.maxContextTokens,
+                                true,
+                                action.existingModelId,
+                            )
+                        }
+                        pendingMeteredAction = null
                     },
                 ) {
-                    Text("Download Anyway")
+                    Text("Download Now")
                 }
             },
             dismissButton = {
                 TextButton(
                     onClick = {
-                        // Queue on unmetered Wi-Fi only so user doesn't lose the request
-                        onStartUrlDownload(
-                            req.displayName,
-                            req.url,
-                            req.maxContextTokens,
-                            false,
-                            req.existingModelId,
-                        )
-                        pendingMeteredConfirmation = null
+                        when (action) {
+                            is PendingDownloadAction.Catalog -> onStartCatalogDownload(action.item, false)
+                            is PendingDownloadAction.CustomUrl -> onStartUrlDownload(
+                                action.displayName,
+                                action.url,
+                                action.maxContextTokens,
+                                false,
+                                action.existingModelId,
+                            )
+                        }
+                        pendingMeteredAction = null
                     },
                 ) {
                     Text("Wait for Wi-Fi")
@@ -394,9 +508,258 @@ fun ModelsScreen(
 }
 
 @Composable
-private fun DownloadModelDialog(
+private fun CatalogModelRow(
+    ranked: RankedCatalogModel,
+    existingModel: ModelEntity?,
+    progress: DownloadProgressSnapshot?,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val item = ranked.item
+    val isDownloading = existingModel?.status == ModelStatus.DOWNLOADING
+    val isReady = existingModel?.status == ModelStatus.READY
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = item.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${item.approxSizeLabel} · ${item.minRamGb} GB+ RAM",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                BadgeRow {
+                    HardwareFitBadge(fit = ranked.fit)
+                    if (item.supportsVision) {
+                        CapabilityBadge(text = "Vision")
+                    }
+                    if (item.supportsThinking) {
+                        CapabilityBadge(text = "Think")
+                    }
+                }
+            }
+
+            // Right-side circular Download / Progress Cancel / Installed indicator
+            when {
+                isDownloading -> {
+                    val pct = progress?.percent ?: 0
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(44.dp)) {
+                        CircularProgressIndicator(
+                            progress = { (pct / 100f).coerceIn(0.05f, 1f) },
+                            strokeWidth = 3.dp,
+                            modifier = Modifier.size(42.dp),
+                        )
+                        IconButton(onClick = onCancel, modifier = Modifier.size(34.dp)) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Cancel download",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+
+                isReady -> {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier.size(42.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Installed",
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+
+                else -> {
+                    Surface(
+                        onClick = onDownload,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(42.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.ArrowDownward,
+                                contentDescription = "Download ${item.displayName}",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (isDownloading) {
+            val pct = progress?.percent ?: 0
+            val dlLabel = HardwareRamAdvisor.formatBytes(progress?.bytesDownloaded ?: 0L)
+            val totalLabel = if ((progress?.totalBytes ?: -1L) > 0L) {
+                HardwareRamAdvisor.formatBytes(progress!!.totalBytes)
+            } else {
+                item.approxSizeLabel
+            }
+            LinearProgressIndicator(
+                progress = { pct / 100f },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                text = "Downloading · $dlLabel / $totalLabel ($pct%)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun InstalledModelRow(
+    model: ModelEntity,
+    isLoaded: Boolean,
+    isGlobalDefault: Boolean,
+    progress: DownloadProgressSnapshot?,
+    onSetGlobalDefault: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit,
+    onUninstall: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = model.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = buildString {
+                        append(model.status.name)
+                        if (model.sizeBytes > 0L) {
+                            append(" · ${HardwareRamAdvisor.formatBytes(model.sizeBytes)}")
+                        }
+                        if (isLoaded) append(" · LOADED")
+                        if (isGlobalDefault) append(" · DEFAULT")
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when (model.status) {
+                        ModelStatus.READY -> MaterialTheme.colorScheme.primary
+                        ModelStatus.DOWNLOADING -> MaterialTheme.colorScheme.secondary
+                        ModelStatus.MISSING -> MaterialTheme.colorScheme.error
+                    },
+                )
+                if (model.supportsVision || model.supportsThinking) {
+                    BadgeRow {
+                        if (model.supportsVision) CapabilityBadge(text = "Vision")
+                        if (model.supportsThinking) CapabilityBadge(text = "Think")
+                    }
+                }
+            }
+
+            if (model.status == ModelStatus.READY) {
+                IconButton(onClick = onSetGlobalDefault, modifier = Modifier.size(38.dp)) {
+                    Icon(
+                        imageVector = if (isGlobalDefault) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                        contentDescription = "Set global default",
+                        tint = if (isGlobalDefault) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
+
+            if (model.status == ModelStatus.MISSING && !model.sourceUrl.isNullOrBlank()) {
+                IconButton(onClick = onResume, modifier = Modifier.size(38.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Resume download",
+                    )
+                }
+            }
+
+            // Right-side circular Uninstall (trash) button
+            Surface(
+                onClick = onUninstall,
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                modifier = Modifier.size(40.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Uninstall ${model.displayName}",
+                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+
+        if (model.status == ModelStatus.DOWNLOADING) {
+            val pct = progress?.percent ?: 0
+            LinearProgressIndicator(
+                progress = { pct / 100f },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "${HardwareRamAdvisor.formatBytes(progress?.bytesDownloaded ?: 0L)} ($pct%)",
+                    style = MaterialTheme.typography.labelSmall,
+                )
+                TextButton(onClick = onCancel) {
+                    Text("Pause")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomUrlDownloadDialog(
     onDismiss: () -> Unit,
-    onStart: (PendingDownloadRequest) -> Unit,
+    onStart: (PendingDownloadAction.CustomUrl) -> Unit,
 ) {
     var displayName by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("") }
@@ -404,36 +767,16 @@ private fun DownloadModelDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Download .litertlm Model") },
+        shape = RoundedCornerShape(24.dp),
+        title = { Text("Custom .litertlm URL") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Quick-fill from litert-community or paste any direct .litertlm URL (supports HTTP Range resume):",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                KozoEdgeViewModel.CURATED_CATALOG.forEach { item ->
-                    AssistChip(
-                        onClick = {
-                            displayName = item.displayName
-                            url = item.sourceUrl
-                            maxContextText = item.maxContextTokens.toString()
-                        },
-                        label = {
-                            Text(
-                                "${item.displayName} (${item.approxSizeLabel})",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
                 OutlinedTextField(
                     value = displayName,
                     onValueChange = { displayName = it },
                     label = { Text("Display Name") },
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -441,6 +784,7 @@ private fun DownloadModelDialog(
                     onValueChange = { url = it },
                     label = { Text("Direct .litertlm URL") },
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -448,32 +792,32 @@ private fun DownloadModelDialog(
                     onValueChange = { maxContextText = it.filter(Char::isDigit) },
                     label = { Text("Max Context Tokens") },
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         },
         confirmButton = {
             Button(
+                shape = CircleShape,
+                enabled = url.isNotBlank(),
                 onClick = {
                     val maxCtx = maxContextText.toIntOrNull()?.coerceIn(1024, 32768)
                         ?: ModelEntity.DEFAULT_MAX_CONTEXT_TOKENS
                     onStart(
-                        PendingDownloadRequest(
+                        PendingDownloadAction.CustomUrl(
                             displayName = displayName.ifBlank { "LiteRT-LM Model" },
                             url = url.trim(),
                             maxContextTokens = maxCtx,
                         ),
                     )
                 },
-                enabled = url.isNotBlank(),
             ) {
                 Text("Download")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
+            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }

@@ -29,6 +29,7 @@ class InferenceManagerTest {
         sourceUrl = null,
         status = ModelStatus.READY,
         maxContextTokens = 4096,
+        supportsThinking = true,
     )
 
     private val modelB = ModelEntity(
@@ -39,18 +40,23 @@ class InferenceManagerTest {
         sourceUrl = null,
         status = ModelStatus.READY,
         maxContextTokens = 4096,
+        supportsVision = true,
     )
 
     private class RecordingEngineFactory(
         private val failInitForModelId: String? = null,
         private val failInitForBackend: PreferredBackend? = null,
+        private val onChunkTick: () -> Unit = {},
     ) : LlmEngineFactory {
         val events = CopyOnWriteArrayList<String>()
         val liveEngines = AtomicInteger(0)
         val peakLiveEngines = AtomicInteger(0)
+        val createdEngineSpecs = CopyOnWriteArrayList<LlmEngineSpec>()
         val createdConversations = CopyOnWriteArrayList<LlmConversationSpec>()
+        val recordedExtraContexts = CopyOnWriteArrayList<Map<String, Any>>()
 
         override fun create(spec: LlmEngineSpec): LlmEngineHandle {
+            createdEngineSpecs.add(spec)
             return object : LlmEngineHandle {
                 override val spec: LlmEngineSpec = spec
                 private var initialized = false
@@ -73,14 +79,20 @@ class InferenceManagerTest {
                         private var convClosed = false
                         override fun sendMessageStream(
                             userText: String,
-                            enableThinking: Boolean,
+                            imagePaths: List<String>,
+                            extraContext: Map<String, Any>,
                             thinkingTokenBudget: Int,
                         ): Flow<LlmStreamChunk> = flow {
                             events.add("STREAM:${spec.modelId}:$userText")
-                            if (enableThinking) {
-                                emit(LlmStreamChunk(thought = "reasoning..."))
+                            recordedExtraContexts.add(extraContext)
+                            val thinkingOn = (extraContext["enable_thinking"] as? Boolean) ?: false
+                            if (thinkingOn) {
+                                onChunkTick()
+                                emit(LlmStreamChunk(thought = "step-by-step reasoning"))
                             }
+                            onChunkTick()
                             emit(LlmStreamChunk(text = "Reply "))
+                            onChunkTick()
                             emit(LlmStreamChunk(text = "from ${spec.modelId}"))
                         }
 
@@ -135,13 +147,49 @@ class InferenceManagerTest {
         )
 
         assertTrue(result.isSuccess)
-        assertEquals("Reply from model_a", result.getOrNull())
+        assertEquals("Reply from model_a", result.getOrNull()?.text)
         assertEquals(
             listOf("INIT:model_a:CPU", "CONV_CREATE:model_a:think=false", "STREAM:model_a:Hi"),
             factory.events,
         )
         assertEquals(1, factory.peakLiveEngines.get())
+        assertEquals(mapOf("enable_thinking" to false), factory.recordedExtraContexts.last())
         assertNotNull(manager.state.value.lastTurnStats)
+    }
+
+    @Test
+    fun ttftAndTokensPerSec_plusThinkingExtraContextAndThoughtChannel() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var nowMs = 0L
+        val factory = RecordingEngineFactory(onChunkTick = { nowMs += 100L })
+        val manager = InferenceManager(
+            cacheDirPath = "/tmp/cache",
+            engineFactory = factory,
+            customDispatcher = dispatcher,
+            nanoClock = { nowMs * 1_000_000L },
+        )
+        val prompt = PromptBuilder().build("System", emptyList(), emptyList())
+
+        val result = manager.sendMessage(
+            chatId = "chat_think",
+            model = modelA,
+            backend = PreferredBackend.CPU,
+            builtPrompt = prompt,
+            userText = "Solve it",
+            enableThinking = true,
+            samplerConfig = LlmSamplerConfig(temperature = 0.4, topK = 20, topP = 0.8),
+        )
+
+        val turn = result.getOrThrow()
+        assertEquals(mapOf("enable_thinking" to true), factory.recordedExtraContexts.single())
+        assertEquals("step-by-step reasoning", turn.thoughtContent)
+        assertEquals("Reply from model_a", turn.text)
+        assertEquals(100L, turn.ttftMs)
+        assertEquals(200L, turn.totalMs - turn.ttftMs)
+        assertTrue("Expected positive tok/s throughput", turn.tokensPerSec > 0.0)
+        assertEquals(0.4, factory.createdConversations.single().samplerConfig.temperature, 0.001)
+        assertEquals(20, factory.createdConversations.single().samplerConfig.topK)
+        assertEquals(0.8, factory.createdConversations.single().samplerConfig.topP, 0.001)
     }
 
     @Test
@@ -153,11 +201,7 @@ class InferenceManagerTest {
             engineFactory = factory,
             customDispatcher = dispatcher,
         )
-        val prompt = PromptBuilder().build(
-            chatSystemPrompt = "System prompt",
-            referencedChats = emptyList(),
-            historyMessages = emptyList(),
-        )
+        val prompt = PromptBuilder().build("System prompt", emptyList(), emptyList())
 
         manager.sendMessage("chat_1", modelA, PreferredBackend.CPU, prompt, "First")
         manager.sendMessage("chat_1", modelB, PreferredBackend.CPU, prompt, "Second")
@@ -170,10 +214,11 @@ class InferenceManagerTest {
         assertTrue("Engine A must close strictly before Engine B initializes", closeEngineIdx < initBIdx)
         assertEquals("At most 1 engine may ever exist in RAM", 1, factory.peakLiveEngines.get())
         assertEquals(modelB.id, manager.state.value.loadedModelId)
+        assertTrue("Vision model spec should enable supportsVision", factory.createdEngineSpecs.last().supportsVision)
     }
 
     @Test
-    fun changingAttachedRefsOrThinking_rebuildsConversationWithoutReloadingEngine() = runTest {
+    fun changingSamplerOrThinking_rebuildsConversationWithoutReloadingEngine() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val factory = RecordingEngineFactory()
         val manager = InferenceManager(
@@ -183,18 +228,33 @@ class InferenceManagerTest {
         )
         val builder = PromptBuilder()
 
-        val prompt1 = builder.build("Base prompt", emptyList(), emptyList())
-        manager.sendMessage("chat_1", modelA, PreferredBackend.CPU, prompt1, "Turn 1", enableThinking = false)
-
-        // Toggling thinking mode rebuilds the conversation without reloading the warm engine.
-        val prompt2 = builder.build("Base prompt", emptyList(), emptyList())
-        manager.sendMessage("chat_1", modelA, PreferredBackend.CPU, prompt2, "Turn 2", enableThinking = true)
+        val prompt = builder.build("Base prompt", emptyList(), emptyList())
+        manager.sendMessage(
+            chatId = "chat_1",
+            model = modelA,
+            backend = PreferredBackend.CPU,
+            builtPrompt = prompt,
+            userText = "Turn 1",
+            enableThinking = false,
+            samplerConfig = LlmSamplerConfig(temperature = 0.7),
+        )
+        manager.sendMessage(
+            chatId = "chat_1",
+            model = modelA,
+            backend = PreferredBackend.CPU,
+            builtPrompt = prompt,
+            userText = "Turn 2",
+            enableThinking = true,
+            samplerConfig = LlmSamplerConfig(temperature = 0.2),
+        )
 
         assertEquals(1, factory.events.count { it.startsWith("INIT:model_a") })
         assertEquals(2, factory.events.count { it.startsWith("CONV_CREATE:model_a") })
         assertEquals(1, factory.events.count { it == "CONV_CLOSE:model_a" })
         assertFalse(factory.createdConversations.first().enableThinking)
         assertTrue(factory.createdConversations.last().enableThinking)
+        assertEquals(mapOf("enable_thinking" to false), factory.recordedExtraContexts[0])
+        assertEquals(mapOf("enable_thinking" to true), factory.recordedExtraContexts[1])
     }
 
     @Test
@@ -211,10 +271,7 @@ class InferenceManagerTest {
         val result = manager.sendMessage("chat_1", modelA, PreferredBackend.AUTO, prompt, "Hi")
         assertTrue(result.isSuccess)
         assertEquals(PreferredBackend.CPU, manager.state.value.activeBackend)
-        assertFalse(
-            "Failed GPU engine must never be closed",
-            factory.events.contains("ENGINE_CLOSE:model_a"),
-        )
+        assertFalse(factory.events.contains("ENGINE_CLOSE:model_a"))
         assertEquals(
             listOf(
                 "INIT:model_a:GPU",
@@ -224,6 +281,25 @@ class InferenceManagerTest {
             ),
             factory.events,
         )
+    }
+
+    @Test
+    fun npuBackend_forwardsNativeLibraryDirToEngineSpec() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val factory = RecordingEngineFactory()
+        val manager = InferenceManager(
+            cacheDirPath = "/tmp/cache",
+            nativeLibraryDir = "/data/app/lib/arm64",
+            engineFactory = factory,
+            customDispatcher = dispatcher,
+        )
+        val prompt = PromptBuilder().build("Prompt", emptyList(), emptyList())
+
+        val res = manager.sendMessage("chat_npu", modelA, PreferredBackend.NPU, prompt, "Ping")
+        assertTrue(res.isSuccess)
+        assertEquals(PreferredBackend.NPU, factory.createdEngineSpecs.single().backend)
+        assertEquals("/data/app/lib/arm64", factory.createdEngineSpecs.single().nativeLibraryDir)
+        assertEquals("NPU", res.getOrThrow().backendLabel)
     }
 
     @Test

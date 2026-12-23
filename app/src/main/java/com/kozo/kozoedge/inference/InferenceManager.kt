@@ -40,6 +40,16 @@ data class TurnPerformanceStats(
     val backendLabel: String,
 )
 
+data class InferenceTurnResult(
+    val text: String,
+    val thoughtContent: String?,
+    val ttftMs: Long,
+    val tokensPerSec: Double,
+    val totalMs: Long,
+    val estimatedTokens: Int,
+    val backendLabel: String,
+)
+
 data class InferenceEngineState(
     val phase: EnginePhase = EnginePhase.UNLOADED,
     val loadedModelId: String? = null,
@@ -50,6 +60,8 @@ data class InferenceEngineState(
     val streamingChatId: String? = null,
     val streamingText: String = "",
     val streamingThought: String = "",
+    val streamingTtftMs: Long? = null,
+    val streamingTokensPerSec: Double? = null,
     val lastTurnStats: TurnPerformanceStats? = null,
     val lastError: String? = null,
 ) {
@@ -66,6 +78,7 @@ private data class EngineSignature(
     val requestedBackend: PreferredBackend,
     val cpuThreadCount: Int,
     val maxNumTokens: Int,
+    val supportsVision: Boolean,
 )
 
 private data class ConversationSignature(
@@ -73,6 +86,7 @@ private data class ConversationSignature(
     val modelId: String,
     val systemInstructionHash: Int,
     val enableThinking: Boolean,
+    val samplerConfig: LlmSamplerConfig,
 )
 
 /**
@@ -91,6 +105,7 @@ private data class ConversationSignature(
  */
 class InferenceManager(
     private val cacheDirPath: String,
+    private val nativeLibraryDir: String? = null,
     private val engineFactory: LlmEngineFactory = LiteRtLmEngineFactory(),
     customDispatcher: CoroutineDispatcher? = null,
     private val nanoClock: () -> Long = { System.nanoTime() },
@@ -120,10 +135,6 @@ class InferenceManager(
     private val _state = MutableStateFlow(InferenceEngineState())
     val state: StateFlow<InferenceEngineState> = _state.asStateFlow()
 
-    /**
-     * Explicitly preloads or switches to [model], ensuring any existing streaming is stopped
-     * and the previous engine is fully closed before `initialize()` runs on the new model.
-     */
     suspend fun switchModel(
         model: ModelEntity,
         backend: PreferredBackend,
@@ -150,25 +161,20 @@ class InferenceManager(
         }
     }
 
-    /**
-     * Lazy-loads [model] if not already warm, ensures the active [LlmConversationHandle] matches
-     * [chatId], [builtPrompt.systemInstruction], and [enableThinking], and streams tokens for [userText].
-     *
-     * When [backend] is [PreferredBackend.AUTO] and a GPU conversation fails on first execution
-     * (for example, missing OpenCL library on older devices), transparently falls back to CPU once.
-     */
     suspend fun sendMessage(
         chatId: String,
         model: ModelEntity,
         backend: PreferredBackend,
         builtPrompt: BuiltConversationPrompt,
         userText: String,
+        imagePaths: List<String> = emptyList(),
         maxOutputTokens: Int? = null,
         enableThinking: Boolean = false,
+        samplerConfig: LlmSamplerConfig = LlmSamplerConfig(),
         cpuThreadCount: Int = 4,
         maxContextTokens: Int = model.maxContextTokens,
         onToken: suspend (accumulatedText: String) -> Unit = {},
-    ): Result<String> = withContext(engineDispatcher) {
+    ): Result<InferenceTurnResult> = withContext(engineDispatcher) {
         lifecycleMutex.withLock {
             try {
                 ensureModelLoadedLocked(
@@ -177,17 +183,19 @@ class InferenceManager(
                     cpuThreadCount = cpuThreadCount,
                     maxContextTokens = maxContextTokens,
                 )
-                val reply = runTurnLocked(
+                val turnResult = runTurnLocked(
                     chatId = chatId,
                     model = model,
                     builtPrompt = builtPrompt,
                     userText = userText,
+                    imagePaths = imagePaths,
                     maxOutputTokens = maxOutputTokens,
                     enableThinking = enableThinking,
+                    samplerConfig = samplerConfig,
                     cpuThreadCount = cpuThreadCount,
                     onToken = onToken,
                 )
-                Result.success(reply)
+                Result.success(turnResult)
             } catch (e: CancellationException) {
                 cancelStreamingSignal()
                 _state.update {
@@ -196,12 +204,12 @@ class InferenceManager(
                         streamingChatId = null,
                         streamingText = "",
                         streamingThought = "",
+                        streamingTtftMs = null,
+                        streamingTokensPerSec = null,
                     )
                 }
                 throw e
             } catch (e: Exception) {
-                // If AUTO picked GPU and execution failed (e.g. OpenCL runtime error on first reply),
-                // cleanly release GPU and retry once on CPU.
                 val wasAutoGpu = backend == PreferredBackend.AUTO &&
                     activeEngine?.spec?.backend == PreferredBackend.GPU
                 if (wasAutoGpu) {
@@ -213,17 +221,19 @@ class InferenceManager(
                             maxContextTokens = maxContextTokens,
                             overrideSigBackend = PreferredBackend.AUTO,
                         )
-                        val fallbackReply = runTurnLocked(
+                        val fallbackResult = runTurnLocked(
                             chatId = chatId,
                             model = model,
                             builtPrompt = builtPrompt,
                             userText = userText,
+                            imagePaths = imagePaths,
                             maxOutputTokens = maxOutputTokens,
                             enableThinking = enableThinking,
+                            samplerConfig = samplerConfig,
                             cpuThreadCount = cpuThreadCount,
                             onToken = onToken,
                         )
-                        return@withLock Result.success(fallbackReply)
+                        return@withLock Result.success(fallbackResult)
                     } catch (fallbackErr: CancellationException) {
                         throw fallbackErr
                     } catch (fallbackErr: Exception) {
@@ -233,6 +243,8 @@ class InferenceManager(
                                 streamingChatId = null,
                                 streamingText = "",
                                 streamingThought = "",
+                                streamingTtftMs = null,
+                                streamingTokensPerSec = null,
                                 lastError = fallbackErr.message ?: "Inference failed",
                             )
                         }
@@ -246,6 +258,8 @@ class InferenceManager(
                         streamingChatId = null,
                         streamingText = "",
                         streamingThought = "",
+                        streamingTtftMs = null,
+                        streamingTokensPerSec = null,
                         lastError = e.message ?: "Inference failed",
                     )
                 }
@@ -259,16 +273,19 @@ class InferenceManager(
         model: ModelEntity,
         builtPrompt: BuiltConversationPrompt,
         userText: String,
+        imagePaths: List<String>,
         maxOutputTokens: Int?,
         enableThinking: Boolean,
+        samplerConfig: LlmSamplerConfig,
         cpuThreadCount: Int,
         onToken: suspend (accumulatedText: String) -> Unit,
-    ): String {
+    ): InferenceTurnResult {
         val desiredSig = ConversationSignature(
             chatId = chatId,
             modelId = model.id,
             systemInstructionHash = builtPrompt.systemInstruction.hashCode(),
             enableThinking = enableThinking,
+            samplerConfig = samplerConfig,
         )
 
         val conversation = if (
@@ -284,6 +301,7 @@ class InferenceManager(
                     initialHistory = builtPrompt.initialHistory,
                     maxOutputTokens = maxOutputTokens,
                     enableThinking = enableThinking,
+                    samplerConfig = samplerConfig,
                 ),
             )
             activeConversation = created
@@ -299,38 +317,63 @@ class InferenceManager(
                 streamingChatId = chatId,
                 streamingText = "",
                 streamingThought = "",
+                streamingTtftMs = null,
+                streamingTokensPerSec = null,
                 lastError = null,
             )
         }
 
         val startNanos = nanoClock()
-        var firstVisibleNanos = -1L
+        var firstTokenNanos = -1L
         val accumulator = StringBuilder()
         val thoughtAccumulator = StringBuilder()
         var streamFailure: Throwable? = null
+
+        val extraContext = mapOf<String, Any>("enable_thinking" to enableThinking)
 
         isStreamActive = true
         val streamJob = scope.launch(engineDispatcher) {
             try {
                 conversation.sendMessageStream(
                     userText = userText,
-                    enableThinking = enableThinking,
+                    imagePaths = imagePaths,
+                    extraContext = extraContext,
                 ).collect { chunk ->
+                    val hasAnyContent = chunk.thought.isNotEmpty() || chunk.text.isNotEmpty()
+                    if (hasAnyContent && firstTokenNanos < 0L) {
+                        firstTokenNanos = nanoClock()
+                    }
                     if (chunk.thought.isNotEmpty()) {
                         thoughtAccumulator.append(chunk.thought)
                     }
                     if (chunk.text.isNotEmpty()) {
-                        if (firstVisibleNanos < 0L) {
-                            firstVisibleNanos = nanoClock()
-                        }
                         accumulator.append(chunk.text)
                     }
                     val currentText = accumulator.toString()
                     val currentThought = thoughtAccumulator.toString()
+                    val nowNanos = nanoClock()
+                    val liveTtftMs = if (firstTokenNanos >= startNanos) {
+                        ((firstTokenNanos - startNanos) / 1_000_000L).coerceAtLeast(1L)
+                    } else {
+                        null
+                    }
+                    val estTokensLive = TokenEstimator.estimateTextTokens(currentText + currentThought)
+                    val liveDecodeMs = if (firstTokenNanos >= startNanos) {
+                        ((nowNanos - firstTokenNanos) / 1_000_000L).coerceAtLeast(1L)
+                    } else {
+                        1L
+                    }
+                    val liveTps = if (liveTtftMs != null && estTokensLive > 0) {
+                        (estTokensLive * 1000.0) / liveDecodeMs.toDouble()
+                    } else {
+                        null
+                    }
                     _state.update {
                         it.copy(
                             streamingText = currentText,
                             streamingThought = currentThought,
+                            streamingTtftMs = liveTtftMs,
+                            streamingTokensPerSec = liveTps,
                         )
                     }
                     if (chunk.text.isNotEmpty()) {
@@ -354,34 +397,46 @@ class InferenceManager(
 
         val endNanos = nanoClock()
         val totalMs = ((endNanos - startNanos) / 1_000_000L).coerceAtLeast(1L)
-        val ttftMs = if (firstVisibleNanos >= startNanos) {
-            ((firstVisibleNanos - startNanos) / 1_000_000L).coerceAtLeast(1L)
+        val ttftMs = if (firstTokenNanos >= startNanos) {
+            ((firstTokenNanos - startNanos) / 1_000_000L).coerceAtLeast(1L)
         } else {
             totalMs
         }
+        val actualBackend = activeEngine?.spec?.backend ?: PreferredBackend.CPU
+        val backendLabel = when (actualBackend) {
+            PreferredBackend.NPU -> "NPU"
+            PreferredBackend.GPU -> "GPU"
+            PreferredBackend.CPU, PreferredBackend.AUTO ->
+                if (cpuThreadCount > 0) "CPU ${cpuThreadCount}T" else "CPU"
+        }
 
-        if (streamJob.isCancelled && accumulator.isEmpty()) {
+        if (streamJob.isCancelled && accumulator.isEmpty() && thoughtAccumulator.isEmpty()) {
             _state.update {
                 it.copy(
                     phase = if (activeEngine != null) EnginePhase.READY else EnginePhase.UNLOADED,
                     streamingChatId = null,
                     streamingText = "",
                     streamingThought = "",
+                    streamingTtftMs = null,
+                    streamingTokensPerSec = null,
                 )
             }
-            return ""
+            return InferenceTurnResult(
+                text = "",
+                thoughtContent = null,
+                ttftMs = ttftMs,
+                tokensPerSec = 0.0,
+                totalMs = totalMs,
+                estimatedTokens = 0,
+                backendLabel = backendLabel,
+            )
         }
 
         val finalReply = accumulator.toString()
-        val estTokens = TokenEstimator.estimateTextTokens(finalReply + thoughtAccumulator.toString())
+        val finalThought = thoughtAccumulator.toString().trim().takeIf { it.isNotEmpty() }
+        val estTokens = TokenEstimator.estimateTextTokens(finalReply + (finalThought ?: ""))
         val decodeMs = (totalMs - ttftMs).coerceAtLeast(1L)
         val tps = if (estTokens > 0) (estTokens * 1000.0) / decodeMs.toDouble() else 0.0
-        val actualBackend = activeEngine?.spec?.backend ?: PreferredBackend.CPU
-        val backendLabel = if (actualBackend == PreferredBackend.GPU) {
-            "GPU"
-        } else {
-            if (cpuThreadCount > 0) "CPU ${cpuThreadCount}T" else "CPU"
-        }
 
         _state.update {
             it.copy(
@@ -389,6 +444,8 @@ class InferenceManager(
                 streamingChatId = null,
                 streamingText = "",
                 streamingThought = "",
+                streamingTtftMs = null,
+                streamingTokensPerSec = null,
                 lastTurnStats = TurnPerformanceStats(
                     ttftMs = ttftMs,
                     totalMs = totalMs,
@@ -398,13 +455,17 @@ class InferenceManager(
                 ),
             )
         }
-        return finalReply
+        return InferenceTurnResult(
+            text = finalReply,
+            thoughtContent = finalThought,
+            ttftMs = ttftMs,
+            tokensPerSec = tps,
+            totalMs = totalMs,
+            estimatedTokens = estTokens,
+            backendLabel = backendLabel,
+        )
     }
 
-    /**
-     * Generates a concise local summary using the currently warm engine (without loading a new
-     * engine if unloaded). Always runs with `enableThinking = false` for fast summaries.
-     */
     suspend fun generateSummaryIfWarm(
         transcript: String,
     ): Result<String>? = withContext(engineDispatcher) {
@@ -422,7 +483,10 @@ class InferenceManager(
                     ),
                 )
                 val out = StringBuilder()
-                tempConv.sendMessageStream(transcript, enableThinking = false).collect { chunk ->
+                tempConv.sendMessageStream(
+                    userText = transcript,
+                    extraContext = mapOf("enable_thinking" to false),
+                ).collect { chunk ->
                     if (chunk.text.isNotEmpty()) {
                         out.append(chunk.text)
                     }
@@ -488,13 +552,14 @@ class InferenceManager(
         maxContextTokens: Int,
         overrideSigBackend: PreferredBackend? = null,
     ) {
-        val effectiveContext = maxContextTokens.coerceIn(1024, model.maxContextTokens.coerceAtLeast(1024))
+        val effectiveContext = maxContextTokens.coerceIn(1024, maxOf(model.maxContextTokens, maxContextTokens))
         val desiredSig = EngineSignature(
             modelId = model.id,
             modelPath = model.filePath,
             requestedBackend = overrideSigBackend ?: requestedBackend,
             cpuThreadCount = cpuThreadCount,
             maxNumTokens = effectiveContext,
+            supportsVision = model.supportsVision,
         )
 
         if (activeEngine != null && activeEngineSig == desiredSig) {
@@ -519,6 +584,7 @@ class InferenceManager(
             PreferredBackend.AUTO -> listOf(PreferredBackend.GPU, PreferredBackend.CPU)
             PreferredBackend.GPU -> listOf(PreferredBackend.GPU)
             PreferredBackend.CPU -> listOf(PreferredBackend.CPU)
+            PreferredBackend.NPU -> listOf(PreferredBackend.NPU)
         }
 
         var lastException: Exception? = null
@@ -530,6 +596,8 @@ class InferenceManager(
                 maxNumTokens = effectiveContext,
                 backend = concreteBackend,
                 cpuThreadCount = cpuThreadCount,
+                nativeLibraryDir = nativeLibraryDir,
+                supportsVision = model.supportsVision,
             )
             val candidate = engineFactory.create(spec)
             try {

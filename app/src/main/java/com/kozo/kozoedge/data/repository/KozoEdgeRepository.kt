@@ -1,6 +1,7 @@
 package com.kozo.kozoedge.data.repository
 
 import com.kozo.kozoedge.data.db.ChatEntity
+import com.kozo.kozoedge.data.db.ChatMode
 import com.kozo.kozoedge.data.db.ChatRefEntity
 import com.kozo.kozoedge.data.db.ChatRefMode
 import com.kozo.kozoedge.data.db.KozoEdgeDatabase
@@ -10,7 +11,6 @@ import com.kozo.kozoedge.data.db.MessageRole
 import com.kozo.kozoedge.data.db.ModelEntity
 import com.kozo.kozoedge.data.db.ModelStatus
 import com.kozo.kozoedge.data.db.PresetEntity
-import com.kozo.kozoedge.data.db.PresetType
 import com.kozo.kozoedge.data.db.StarterPresets
 import com.kozo.kozoedge.data.settings.AppSettings
 import com.kozo.kozoedge.data.settings.AppSettingsRepository
@@ -58,12 +58,25 @@ class KozoEdgeRepository(
     suspend fun setEnableThinking(enabled: Boolean) = settingsStore.setEnableThinking(enabled)
     suspend fun setCpuThreadCount(threads: Int) = settingsStore.setCpuThreadCount(threads)
     suspend fun setMaxContextOverrideTokens(tokens: Int) = settingsStore.setMaxContextOverrideTokens(tokens)
+    suspend fun setTemperature(temperature: Double) = settingsStore.setTemperature(temperature)
+    suspend fun setTopK(topK: Int) = settingsStore.setTopK(topK)
+    suspend fun setTopP(topP: Double) = settingsStore.setTopP(topP)
+    suspend fun resetSamplerDefaults() = settingsStore.resetSamplerDefaults()
+    suspend fun setRamOverrideGb(ramGb: Int?) = settingsStore.setRamOverrideGb(ramGb)
 
     // --- Initialization ---
 
     suspend fun seedStarterPresetsIfNeeded() {
-        if (presetDao.getAll().isEmpty()) {
+        val existing = presetDao.getAll()
+        if (existing.isEmpty()) {
             presetDao.insertAllIgnore(StarterPresets.ALL)
+            return
+        }
+        val missingModes = ChatMode.entries.filter { mode -> existing.none { it.mode == mode } }
+        if (missingModes.isNotEmpty()) {
+            presetDao.insertAllIgnore(
+                missingModes.map { StarterPresets.defaultForMode(it) },
+            )
         }
     }
 
@@ -91,20 +104,22 @@ class KozoEdgeRepository(
     // --- Presets ---
 
     fun observePresets(): Flow<List<PresetEntity>> = presetDao.observeAll()
+    fun observePresetsByMode(mode: ChatMode): Flow<List<PresetEntity>> = presetDao.observeByMode(mode)
     suspend fun getPresets(): List<PresetEntity> = presetDao.getAll()
+    suspend fun getPresetsByMode(mode: ChatMode): List<PresetEntity> = presetDao.getByMode(mode)
     suspend fun getPresetById(id: String): PresetEntity? = presetDao.getById(id)
 
     suspend fun savePreset(
         id: String? = null,
         name: String,
-        type: PresetType,
+        mode: ChatMode,
         systemPrompt: String,
         defaultModelId: String?,
     ): PresetEntity {
         val entity = PresetEntity(
             id = id ?: UUID.randomUUID().toString(),
             name = name.trim(),
-            type = type,
+            mode = mode,
             systemPrompt = systemPrompt.trim(),
             defaultModelId = defaultModelId?.takeIf { it.isNotBlank() },
         )
@@ -121,9 +136,19 @@ class KozoEdgeRepository(
         return if (q.isEmpty()) chatDao.observeAll() else chatDao.searchChats(q)
     }
 
+    fun observeChatsByMode(mode: ChatMode, searchQuery: String = ""): Flow<List<ChatEntity>> {
+        val q = searchQuery.trim()
+        return if (q.isEmpty()) {
+            chatDao.observeByMode(mode)
+        } else {
+            chatDao.searchChatsByMode(mode, q)
+        }
+    }
+
     fun observeChat(chatId: String): Flow<ChatEntity?> = chatDao.observeById(chatId)
     suspend fun getChat(chatId: String): ChatEntity? = chatDao.getById(chatId)
     suspend fun getAllChats(): List<ChatEntity> = chatDao.getAll()
+    suspend fun getChatsByMode(mode: ChatMode): List<ChatEntity> = chatDao.getByMode(mode)
 
     /**
      * Creates a new chat, snapshotting [preset.systemPrompt] (or custom [customSystemPrompt])
@@ -131,21 +156,25 @@ class KozoEdgeRepository(
      */
     suspend fun createChat(
         title: String,
+        mode: ChatMode = ChatMode.CHAT,
         preset: PresetEntity? = null,
         customSystemPrompt: String? = null,
         explicitModelId: String? = null,
     ): ChatEntity {
+        val effectiveMode = preset?.mode ?: mode
         val snapshotPrompt = when {
             !customSystemPrompt.isNullOrBlank() -> customSystemPrompt.trim()
             preset != null -> preset.systemPrompt
-            else -> StarterPresets.ALL.first().systemPrompt
+            else -> StarterPresets.defaultForMode(effectiveMode).systemPrompt
         }
         val chosenModelId = explicitModelId?.takeIf { it.isNotBlank() }
             ?: preset?.defaultModelId?.takeIf { it.isNotBlank() }
 
+        val defaultTitle = if (effectiveMode == ChatMode.K_AI) "New K.AI Chat" else "New Chat"
         val chat = ChatEntity(
             id = UUID.randomUUID().toString(),
-            title = title.trim().ifBlank { "New Chat" },
+            mode = effectiveMode,
+            title = title.trim().ifBlank { defaultTitle },
             modelId = chosenModelId,
             systemPrompt = snapshotPrompt,
             summary = null,
@@ -181,6 +210,10 @@ class KozoEdgeRepository(
         role: MessageRole,
         content: String,
         modelId: String? = null,
+        thoughtContent: String? = null,
+        ttftMs: Long? = null,
+        tokensPerSec: Double? = null,
+        attachmentPath: String? = null,
     ): MessageEntity {
         val now = clock()
         val message = MessageEntity(
@@ -188,7 +221,11 @@ class KozoEdgeRepository(
             chatId = chatId,
             role = role,
             content = content,
+            thoughtContent = thoughtContent?.trim()?.takeIf { it.isNotEmpty() },
             modelId = modelId,
+            ttftMs = ttftMs,
+            tokensPerSec = tokensPerSec,
+            attachmentPath = attachmentPath?.takeIf { it.isNotBlank() },
             tokenCount = TokenEstimator.estimateMessageTokens(content),
             createdAt = now,
         )
@@ -234,9 +271,6 @@ class KozoEdgeRepository(
 
     /**
      * Resolves attached `chat_refs` into bounded read-only excerpts for [PromptBuilder].
-     * - `SUMMARY`: uses `targetChat.summary`
-     * - `RECENT`: uses last [recentMessageLimit] turns from `target_chat_id`
-     * - `SEARCH`: runs SQLite FTS5 `MATCH` strictly scoped to `target_chat_id`
      */
     suspend fun resolveChatReferences(
         sourceChatId: String,
@@ -300,10 +334,6 @@ class KozoEdgeRepository(
         return messageDao.searchFtsRaw(raw)
     }
 
-    /**
-     * Generates a concise deterministic extractive summary locally even when no LLM is loaded,
-     * useful as an instant offline fallback or baseline editable summary.
-     */
     suspend fun buildExtractiveSummary(chatId: String, maxChars: Int = 450): String {
         val messages = messageDao.getForChat(chatId)
         if (messages.isEmpty()) return ""
